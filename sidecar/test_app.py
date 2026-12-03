@@ -467,6 +467,20 @@ class EpubTest(unittest.TestCase):
 
         self.assertEqual(markdown, "# Part One\n\nFirst.\n\n# Part Two\n\nSecond.")
 
+    def test_non_linear_documents_follow_the_main_text(self):
+        package = """<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+<manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>
+<item id="notes" href="notes.xhtml" media-type="application/xhtml+xml"/>
+<item id="b" href="b.xhtml" media-type="application/xhtml+xml"/></manifest>
+<spine><itemref idref="a"/><itemref idref="notes" linear="no"/><itemref idref="b" linear="yes"/></spine></package>"""
+        files = {"a.xhtml": xhtml("<p>First.</p>"), "notes.xhtml": xhtml("<p>Note one.</p>"),
+                 "b.xhtml": xhtml("<p>Second.</p>")}
+
+        markdown = app.extract(build_epub(package, files), "notes.epub")["md_content"]
+
+        self.assertEqual(markdown, "First.\n\nSecond.\n\nNote one.")
+
     def test_encrypted_chapters_are_refused(self):
         encryption = ('<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
                       'xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptedData>'

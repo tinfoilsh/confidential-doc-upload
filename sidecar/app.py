@@ -767,8 +767,13 @@ def _extract_epub(data: bytes) -> dict:
         for reference in encryption.iter(f"{XML_ENCRYPTION}CipherReference"):
             encrypted.add(_archive_path("", reference.get("URI", "")))
 
+    # Documents marked non-linear, such as notes or answer keys, sit outside
+    # the reading order, so they follow the main text instead of interrupting it.
+    itemrefs = sorted(spine.iterchildren(f"{EPUB_PACKAGE}itemref"),
+                      key=lambda itemref: itemref.get("linear") == "no")
+
     parts = []
-    for itemref in spine.iterchildren(f"{EPUB_PACKAGE}itemref"):
+    for itemref in itemrefs:
         item = manifest.get(itemref.get("idref"))
         if item is None or item.get("media-type") not in EPUB_DOCUMENT_TYPES:
             continue
