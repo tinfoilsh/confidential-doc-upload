@@ -454,5 +454,30 @@ class EpubTest(unittest.TestCase):
                 app.extract(data, filename)
 
 
+class RtfTest(unittest.TestCase):
+    def test_paragraphs_and_table_rows(self):
+        rtf = (r"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0 Times New Roman;}}"
+               r"{\info{\title Draft title}{\author Someone}}" "\n"
+               r"\pard First paragraph with caf\'e9.\par" "\n"
+               r"\pard Second \b bold\b0  paragraph.\par" "\n"
+               r"\trowd\cellx2000\cellx4000 Region\cell Sales\cell\row" "\n"
+               r"\trowd\cellx2000\cellx4000 EU\cell 40\cell\row" "\n"
+               r"}")
+
+        result = app.extract(rtf.encode("ascii"), "letter.rtf")
+
+        self.assertEqual(result, {
+            "format": "rtf",
+            "md_content": "First paragraph with café.\n\n"
+                          "Second bold paragraph.\n\n"
+                          "Region|Sales|\n\n"
+                          "EU|40|",
+        })
+
+    def test_non_rtf_content_raises(self):
+        with self.assertRaises(ValueError):
+            app.extract(b"%PDF-1.4\n%binary\n", "not-rtf.rtf")
+
+
 if __name__ == "__main__":
     unittest.main()

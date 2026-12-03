@@ -64,6 +64,8 @@ def extract(data: bytes, filename: str) -> dict:
         result = _extract_odf(data)
     elif ext == ".epub":
         result = _extract_epub(data)
+    elif ext == ".rtf":
+        result = _extract_rtf(data)
     elif ext == ".csv":
         result = _extract_csv(data)
     elif ext in (".md", ".markdown"):
@@ -802,6 +804,24 @@ def _epub_toc_titles(archive, manifest: dict, spine, package_dir: str) -> dict:
         if path is not None and title:
             titles.setdefault(path, title)
     return titles
+
+
+# ── RTF ───────────────────────────────────────────────────────────────────
+# Plain text with one paragraph per block. Table cells end with "|", so each
+# table row becomes one line of text.
+
+RTF_SIGNATURE = "{\\rtf"
+
+
+def _extract_rtf(data: bytes) -> dict:
+    from striprtf.striprtf import rtf_to_text
+
+    text = data.decode("utf-8", errors="replace")
+    if not text.lstrip().startswith(RTF_SIGNATURE):
+        raise ValueError("not an RTF document")
+    plain = rtf_to_text(text, errors="replace")
+    paragraphs = [line.strip() for line in plain.splitlines()]
+    return {"format": "rtf", "md_content": "\n\n".join(p for p in paragraphs if p)}
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────
