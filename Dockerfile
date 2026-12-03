@@ -39,7 +39,7 @@ RUN CGO_ENABLED=1 go build -mod=readonly -trimpath -buildvcs=false -o /app/bin/p
 
 # Document parser tests on the runtime's Python and locked libraries. Only
 # `docker build --target sidecar-test .` builds this stage.
-FROM python:3.12.14-alpine@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111 AS sidecar-test
+FROM python:3.12.16-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89 AS sidecar-test
 COPY sidecar/requirements.lock sidecar/requirements-test.lock /tmp/
 RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes \
 	-r /tmp/requirements.lock -r /tmp/requirements-test.lock
@@ -48,10 +48,13 @@ RUN python -B -m unittest discover -s /src -v
 
 # Stage 3: Runtime. The same immutable image runs either the secret-bearing
 # router or the networkless parser broker, selected by the deployment command.
-FROM python:3.12.14-alpine@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111
-# CVE-2026-85091: the base image ships zlib 1.3.2-r0. Drop this once the
-# pinned python image includes zlib >= 1.3.2-r1.
-RUN apk add --no-cache --upgrade zlib=1.3.2-r1
+FROM python:3.12.16-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
+# Security fixes the pinned python image does not ship yet: busybox
+# (CVE-2026-140044), Kerberos (CVE-2026-107364 and others) and zlib
+# (CVE-2026-4738). Drop each pin once the base image includes that version.
+RUN apk add --no-cache --upgrade \
+    busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
+    krb5-libs=1.22.3-r0 zlib=1.4-r0
 RUN addgroup -S -g 65532 app && \
     adduser -S -D -H -u 65532 -G app app && \
     install -d -o app -g app -m 0750 /run/docparser
