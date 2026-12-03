@@ -40,8 +40,10 @@ def extract(data: bytes, filename: str) -> dict:
         result = _extract_pptx(data)
     elif ext in (".html", ".htm"):
         result = _extract_html(data)
-    elif ext in (".xlsx", ".xls"):
+    elif ext == ".xlsx":
         result = _extract_xlsx(data)
+    elif ext == ".xls":
+        result = _extract_xls(data)
     elif ext == ".csv":
         result = _extract_csv(data)
     elif ext in (".md", ".markdown"):
@@ -408,6 +410,56 @@ def _markdown_table(rows: list) -> str:
         if i == 0:
             md_rows.append("| " + " | ".join("---" for _ in row) + " |")
     return "\n".join(md_rows)
+
+
+# ── XLS ───────────────────────────────────────────────────────────────────
+# Legacy binary Excel workbooks, rendered with the XLSX rules above.
+
+XLS_HIDDEN_SHEET = 1
+ZIP_SIGNATURE = b"PK\x03\x04"
+
+
+def _extract_xls(data: bytes) -> dict:
+    # Workbooks saved as XLSX but named .xls are common; read them as XLSX.
+    if data.startswith(ZIP_SIGNATURE):
+        return _extract_xlsx(data)
+
+    import xlrd
+
+    # xlrd logs warnings to stdout by default, which carries the JSON result.
+    book = xlrd.open_workbook(file_contents=data, on_demand=True, logfile=sys.stderr)
+    parts = []
+
+    for index in range(book.nsheets):
+        sheet = book.sheet_by_index(index)
+        if sheet.visibility != XLS_HIDDEN_SHEET:
+            rows = [[_xls_cell_value(cell, book.datemode) for cell in sheet.row(row)]
+                    for row in range(min(sheet.nrows, MAX_SHEET_ROWS))]
+            parts.extend(_sheet_to_markdown(sheet.name, rows))
+        book.unload_sheet(index)
+
+    book.release_resources()
+    return {"format": "xls", "md_content": "\n\n".join(parts)}
+
+
+def _xls_cell_value(cell, datemode: int):
+    """Convert an xlrd cell to the value openpyxl returns for the same cell."""
+    import xlrd
+
+    if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+        return None
+    if cell.ctype == xlrd.XL_CELL_NUMBER:
+        return int(cell.value) if cell.value.is_integer() else cell.value
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        try:
+            return xlrd.xldate_as_datetime(cell.value, datemode)
+        except (xlrd.XLDateError, OverflowError, ValueError):
+            return cell.value
+    if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+        return bool(cell.value)
+    if cell.ctype == xlrd.XL_CELL_ERROR:
+        return xlrd.error_text_from_code.get(cell.value)
+    return cell.value
 
 
 # ── CSV ───────────────────────────────────────────────────────────────────

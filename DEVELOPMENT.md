@@ -10,6 +10,12 @@ docker run --rm -v "$PWD:/src:ro" -w /src doc-upload-builder \
     /bin/sh -c 'go test ./... && go test -race ./... && go vet ./...'
 ```
 
+Run the document parser tests:
+
+```bash
+docker build --target sidecar-test .
+```
+
 Run the parser and router as separate containers with the production isolation flags (`tinfoil-config.yml` applies the equivalent topology in production):
 
 ```bash
