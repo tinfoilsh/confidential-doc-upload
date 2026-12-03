@@ -838,17 +838,38 @@ def _epub_toc_titles(archive, manifest: dict, spine, package_dir: str) -> dict:
 # table row becomes one line of text.
 
 RTF_SIGNATURE = "{\\rtf"
+RTF_ANSI_CODE_PAGE = re.compile(rb"\\ansicpg(\d{1,5})")
+# Windows-1252 is the character set of \ansi, RTF's default.
+RTF_DEFAULT_ENCODING = "cp1252"
 
 
 def _extract_rtf(data: bytes) -> dict:
     from striprtf.striprtf import rtf_to_text
 
-    text = data.decode("utf-8", errors="replace")
+    text = _decode_rtf(data)
     if not text.lstrip().startswith(RTF_SIGNATURE):
         raise ValueError("not an RTF document")
     plain = rtf_to_text(text, errors="replace")
     paragraphs = [line.strip() for line in plain.splitlines()]
     return {"format": "rtf", "md_content": "\n\n".join(p for p in paragraphs if p)}
+
+
+def _decode_rtf(data: bytes) -> str:
+    """Decode RTF bytes for striprtf, which decodes only escaped characters.
+
+    Writers that do not escape non-ASCII characters emit them either as UTF-8
+    or in the ANSI code page the header declares.
+    """
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    match = RTF_ANSI_CODE_PAGE.search(data)
+    encoding = f"cp{int(match.group(1))}" if match else RTF_DEFAULT_ENCODING
+    try:
+        return data.decode(encoding, errors="replace")
+    except LookupError:
+        return data.decode(RTF_DEFAULT_ENCODING, errors="replace")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────

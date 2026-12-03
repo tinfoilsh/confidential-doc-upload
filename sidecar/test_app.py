@@ -545,6 +545,18 @@ class RtfTest(unittest.TestCase):
                           "EU|40|",
         })
 
+    def test_literal_bytes_follow_the_declared_code_page(self):
+        cases = {
+            "declared Cyrillic code page": (rb"{\rtf1\ansi\ansicpg1251 " + "Привет".encode("cp1251") + rb"\par}",
+                                            "Привет"),
+            "default Western code page": (rb"{\rtf1\ansi " + "café".encode("cp1252") + rb"\par}", "café"),
+            "unknown code page": (rb"{\rtf1\ansi\ansicpg99999 " + "café".encode("cp1252") + rb"\par}", "café"),
+            "UTF-8 writer": (rb"{\rtf1\ansi\ansicpg1252 " + "café ✓".encode("utf-8") + rb"\par}", "café ✓"),
+        }
+        for name, (data, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(app.extract(data, "letter.rtf")["md_content"], expected)
+
     def test_non_rtf_content_raises(self):
         with self.assertRaises(ValueError):
             app.extract(b"%PDF-1.4\n%binary\n", "not-rtf.rtf")
