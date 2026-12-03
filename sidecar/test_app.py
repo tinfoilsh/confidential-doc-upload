@@ -6,6 +6,7 @@ import tempfile
 import tracemalloc
 import unittest
 import zipfile
+from unittest import mock
 
 import xlwt
 from openpyxl import Workbook
@@ -339,6 +340,118 @@ class ArchiveLimitTest(unittest.TestCase):
 
         with self.assertRaises(app.ArchiveLimitError):
             app.extract(data, "bzip2.odt")
+
+
+def build_epub(package: str, files: dict, **members) -> bytes:
+    container = ('<?xml version="1.0"?><container version="1.0" '
+                 'xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>'
+                 '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+                 '</rootfiles></container>')
+    return build_zip({
+        "mimetype": "application/epub+zip",
+        "META-INF/container.xml": container,
+        "OEBPS/content.opf": package,
+        **{f"OEBPS/{name}": content for name, content in files.items()},
+        **members,
+    })
+
+
+def xhtml(body: str) -> str:
+    return ('<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" '
+            f'xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Ignored</title></head><body>{body}</body></html>')
+
+
+EPUB3_PACKAGE = """<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Book</dc:title></metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="ch2" href="text/chapter%202.xhtml" media-type="application/xhtml+xml"/>
+<item id="ch1" href="text/chapter1.xhtml" media-type="application/xhtml+xml"/>
+<item id="ch3" href="text/epilogue.xhtml" media-type="application/xhtml+xml"/>
+<item id="remote" href="https://example.com/remote.xhtml" media-type="application/xhtml+xml"/>
+<item id="escape" href="../../outside.xhtml" media-type="application/xhtml+xml"/>
+<item id="css" href="style.css" media-type="text/css"/>
+</manifest>
+<spine><itemref idref="nav"/><itemref idref="ch1"/><itemref idref="remote"/><itemref idref="escape"/><itemref idref="css"/><itemref idref="ch2"/><itemref idref="ch3"/></spine>
+</package>"""
+
+EPUB3_FILES = {
+    "nav.xhtml": xhtml('<nav epub:type="toc"><ol>'
+                       '<li><a href="text/chapter1.xhtml">The Beginning</a></li>'
+                       '<li><a href="text/chapter%202.xhtml#start">Second Chapter</a>'
+                       '<ol><li><a href="text/chapter%202.xhtml#later">Later On</a></li></ol></li>'
+                       '<li><a href="text/epilogue.xhtml">Epilogue</a></li></ol></nav>'),
+    "text/chapter1.xhtml": xhtml("<h1>The Beginning</h1><p>It was a <b>dark</b> night.</p>"),
+    "text/chapter 2.xhtml": xhtml('<section><header><h2 id="start">Second Chapter</h2></header>'
+                                  '<p>Later.</p><ul><li>One</li></ul></section>'),
+    "text/epilogue.xhtml": xhtml("<p><span>Epilogue</span></p><p>The end.</p>"),
+    "style.css": "p { color: red; }",
+}
+
+
+class EpubTest(unittest.TestCase):
+    def test_chapters_follow_spine_with_toc_headings(self):
+        data = build_epub(EPUB3_PACKAGE, EPUB3_FILES, **{"../outside.xhtml": xhtml("<p>Outside</p>")})
+
+        result = app.extract(data, "book.epub")
+
+        self.assertEqual(result["format"], "epub")
+        self.assertEqual(result["md_content"],
+                         "# The Beginning\n\n"
+                         "It was a **dark** night.\n\n"
+                         "# Second Chapter\n\n"
+                         "Later.\n\n"
+                         "- One\n\n"
+                         "# Epilogue\n\n"
+                         "The end.")
+
+    def test_epub2_titles_come_from_ncx(self):
+        package = """<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+<manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+<item id="a" href="a.html" media-type="application/xhtml+xml"/><item id="b" href="b.html" media-type="application/xhtml+xml"/></manifest>
+<spine toc="ncx"><itemref idref="a"/><itemref idref="b"/></spine></package>"""
+        ncx = """<?xml version="1.0"?>
+<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" "http://www.daisy.org/z3986/2005/ncx-2005-1.dtd">
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1"><navMap>
+<navPoint id="p1"><navLabel><text>Part  One</text></navLabel><content src="a.html"/>
+<navPoint id="p2"><navLabel><text>Section</text></navLabel><content src="a.html#s"/></navPoint></navPoint>
+<navPoint id="p3"><navLabel><text>Part Two</text></navLabel><content src="b.html"/></navPoint>
+</navMap></ncx>"""
+        files = {"toc.ncx": ncx, "a.html": xhtml("<p>First.</p>"), "b.html": xhtml("<p>Second.</p>")}
+
+        markdown = app.extract(build_epub(package, files), "old.epub")["md_content"]
+
+        self.assertEqual(markdown, "# Part One\n\nFirst.\n\n# Part Two\n\nSecond.")
+
+    def test_encrypted_chapters_are_refused(self):
+        encryption = ('<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" '
+                      'xmlns:enc="http://www.w3.org/2001/04/xmlenc#"><enc:EncryptedData>'
+                      '<enc:CipherData><enc:CipherReference URI="OEBPS/text/chapter1.xhtml"/>'
+                      '</enc:CipherData></enc:EncryptedData></encryption>')
+        data = build_epub(EPUB3_PACKAGE, EPUB3_FILES, **{"META-INF/encryption.xml": encryption})
+
+        with self.assertRaises(ValueError):
+            app.extract(data, "drm.epub")
+
+    def test_total_decompressed_size_is_capped(self):
+        chapter = xhtml(f"<p>{'a' * (600 * 1024)}</p>")
+        files = dict(EPUB3_FILES, **{"text/chapter1.xhtml": chapter, "text/chapter 2.xhtml": chapter})
+
+        with mock.patch.object(app, "MAX_ARCHIVE_TOTAL_BYTES", MEBIBYTE), \
+                self.assertRaises(app.ArchiveLimitError):
+            app.extract(build_epub(EPUB3_PACKAGE, files), "long.epub")
+
+    def test_corrupt_books_raise(self):
+        epub = build_epub(EPUB3_PACKAGE, EPUB3_FILES)
+        cases = {
+            "truncated.epub": epub[: len(epub) // 2],
+            "missing-container.epub": build_zip({"mimetype": "application/epub+zip"}),
+        }
+        for filename, data in cases.items():
+            with self.subTest(filename), self.assertRaises(Exception):
+                app.extract(data, filename)
 
 
 if __name__ == "__main__":

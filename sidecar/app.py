@@ -14,17 +14,19 @@ import functools
 import io
 import json
 import os
+import posixpath
 import re
 import sys
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 MAX_SHEET_ROWS = 1000
 # The widest grid Excel and LibreOffice support. OpenDocument tables repeat
 # cells by count, so this bounds how far one repeated cell can expand.
 MAX_SHEET_COLUMNS = 16384
 
-# OpenDocument files are ZIP archives read in memory. To refuse
+# OpenDocument and EPUB files are ZIP archives read in memory. To refuse
 # decompression bombs, no member may expand beyond the size of a document the
 # parser accepts directly, and all members read together stay well below the
 # parser's output limit.
@@ -60,6 +62,8 @@ def extract(data: bytes, filename: str) -> dict:
         result = _extract_xls(data)
     elif ext in (".odt", ".ods", ".odp"):
         result = _extract_odf(data)
+    elif ext == ".epub":
+        result = _extract_epub(data)
     elif ext == ".csv":
         result = _extract_csv(data)
     elif ext in (".md", ".markdown"):
@@ -707,6 +711,99 @@ def _odp_shape(shape, slide_parts: list) -> None:
     _odf_blocks(shape, slide_parts)
 
 
+# ── EPUB ──────────────────────────────────────────────────────────────────
+# The book's XHTML documents in reading (spine) order, each converted like
+# HTML. Chapters that do not open with a heading get their table-of-contents
+# title as one.
+
+EPUB_CONTAINER = "{urn:oasis:names:tc:opendocument:xmlns:container}"
+EPUB_PACKAGE = "{http://www.idpf.org/2007/opf}"
+EPUB_NCX = "{http://www.daisy.org/z3986/2005/ncx/}"
+XML_ENCRYPTION = "{http://www.w3.org/2001/04/xmlenc#}"
+EPUB_DOCUMENT_TYPES = ("application/xhtml+xml", "text/html")
+
+
+def _extract_epub(data: bytes) -> dict:
+    archive = _Archive(data)
+
+    container = _parse_xml(archive.read("META-INF/container.xml"))
+    rootfile = container.find(f".//{EPUB_CONTAINER}rootfile")
+    package_path = _archive_path("", rootfile.get("full-path", "")) if rootfile is not None else None
+    if package_path is None:
+        raise ValueError("EPUB has no package document")
+    package = _parse_xml(archive.read(package_path))
+    package_dir = posixpath.dirname(package_path)
+
+    manifest = {item.get("id"): item for item in package.iter(f"{EPUB_PACKAGE}item")}
+    spine = package.find(f"{EPUB_PACKAGE}spine")
+    if spine is None:
+        raise ValueError("EPUB has no reading order")
+    titles = _epub_toc_titles(archive, manifest, spine, package_dir)
+
+    # DRM-protected books list their encrypted documents here.
+    encrypted = set()
+    if "META-INF/encryption.xml" in archive:
+        encryption = _parse_xml(archive.read("META-INF/encryption.xml"))
+        for reference in encryption.iter(f"{XML_ENCRYPTION}CipherReference"):
+            encrypted.add(_archive_path("", reference.get("URI", "")))
+
+    parts = []
+    for itemref in spine.iterchildren(f"{EPUB_PACKAGE}itemref"):
+        item = manifest.get(itemref.get("idref"))
+        if item is None or item.get("media-type") not in EPUB_DOCUMENT_TYPES:
+            continue
+        path = _archive_path(package_dir, item.get("href", ""))
+        if path is None or path not in archive:
+            continue
+        if path in encrypted:
+            raise ValueError("EPUB is encrypted")
+
+        chapter = _extract_html(archive.read(path))["md_content"]
+        title = titles.get(path)
+        if title and not chapter.startswith("#"):
+            first, _, rest = chapter.partition("\n\n")
+            if first.strip() == title:
+                chapter = rest
+            chapter = f"# {title}\n\n{chapter}" if chapter else f"# {title}"
+        if chapter:
+            parts.append(chapter)
+
+    return {"format": "epub", "md_content": "\n\n".join(parts)}
+
+
+def _epub_toc_titles(archive, manifest: dict, spine, package_dir: str) -> dict:
+    """Map each document path to the first table-of-contents title for it."""
+    from bs4 import BeautifulSoup
+
+    entries = []
+    nav = next((item for item in manifest.values()
+                if "nav" in (item.get("properties") or "").split()), None)
+    ncx = manifest.get(spine.get("toc"))
+    if nav is not None:
+        nav_path = _archive_path(package_dir, nav.get("href", ""))
+        if nav_path is not None and nav_path in archive:
+            soup = BeautifulSoup(archive.read(nav_path), "html.parser")
+            toc = soup.find("nav", attrs={"epub:type": "toc"}) or soup.find("nav")
+            for link in toc.find_all("a", href=True) if toc else ():
+                entries.append((posixpath.dirname(nav_path), link["href"], link.get_text(" ", strip=True)))
+    elif ncx is not None:
+        ncx_path = _archive_path(package_dir, ncx.get("href", ""))
+        if ncx_path is not None and ncx_path in archive:
+            for point in _parse_xml(archive.read(ncx_path)).iter(f"{EPUB_NCX}navPoint"):
+                label = point.find(f"{EPUB_NCX}navLabel/{EPUB_NCX}text")
+                content = point.find(f"{EPUB_NCX}content")
+                if label is not None and content is not None:
+                    entries.append((posixpath.dirname(ncx_path), content.get("src", ""),
+                                    " ".join((label.text or "").split())))
+
+    titles = {}
+    for base, href, title in entries:
+        path = _archive_path(base, href)
+        if path is not None and title:
+            titles.setdefault(path, title)
+    return titles
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────
 
 class ArchiveLimitError(ValueError):
@@ -733,7 +830,7 @@ class _Archive:
 
     def read(self, name: str) -> bytes:
         info = self._zip.getinfo(name)
-        # OpenDocument allows only these methods. zipfile decompresses
+        # OpenDocument and EPUB allow only these methods. zipfile decompresses
         # the others without an output bound.
         if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
             raise ArchiveLimitError("archive member uses an unsupported compression method")
@@ -746,6 +843,20 @@ class _Archive:
             raise ArchiveLimitError("archive member is too large")
         self._remaining -= len(content)
         return content
+
+
+def _archive_path(base: str, href: str) -> str | None:
+    """Resolve a relative reference to an archive member name.
+
+    External references and references that leave the archive root return None.
+    """
+    reference = urlsplit(href)
+    if reference.scheme or reference.netloc or not reference.path:
+        return None
+    path = posixpath.normpath(posixpath.join(base, unquote(reference.path)))
+    if path == ".." or path.startswith(("/", "../")):
+        return None
+    return path
 
 
 def _parse_xml(data: bytes):
