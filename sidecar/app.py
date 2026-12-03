@@ -16,6 +16,8 @@ import os
 import sys
 from pathlib import Path
 
+MAX_SHEET_ROWS = 1000
+
 
 def _protect_process() -> None:
     """Prevent same-UID processes from reading this parser through procfs."""
@@ -379,25 +381,33 @@ def _extract_xlsx(data: bytes) -> dict:
         if ws.sheet_state == "hidden":
             continue
 
-        rows = list(ws.iter_rows(values_only=True, max_row=1000))
-        if not rows:
-            continue
-
-        # Skip completely empty sheets
-        if all(all(c is None for c in row) for row in rows):
-            continue
-
-        parts.append(f"## {sheet_name}")
-        md_rows = []
-        for i, row in enumerate(rows):
-            cells = [str(c) if c is not None else "" for c in row]
-            md_rows.append("| " + " | ".join(cells) + " |")
-            if i == 0:
-                md_rows.append("| " + " | ".join("---" for _ in row) + " |")
-        parts.append("\n".join(md_rows))
+        rows = list(ws.iter_rows(values_only=True, max_row=MAX_SHEET_ROWS))
+        parts.extend(_sheet_to_markdown(sheet_name, rows))
 
     wb.close()
     return {"format": "xlsx", "md_content": "\n\n".join(parts)}
+
+
+def _sheet_to_markdown(sheet_name: str, rows: list) -> list[str]:
+    """Render one sheet's rows, with None for blank cells, as a section."""
+    if not rows:
+        return []
+
+    # Skip completely empty sheets
+    if all(all(c is None for c in row) for row in rows):
+        return []
+
+    return [f"## {sheet_name}", _markdown_table(rows)]
+
+
+def _markdown_table(rows: list) -> str:
+    md_rows = []
+    for i, row in enumerate(rows):
+        cells = [str(c) if c is not None else "" for c in row]
+        md_rows.append("| " + " | ".join(cells) + " |")
+        if i == 0:
+            md_rows.append("| " + " | ".join("---" for _ in row) + " |")
+    return "\n".join(md_rows)
 
 
 # ── CSV ───────────────────────────────────────────────────────────────────
