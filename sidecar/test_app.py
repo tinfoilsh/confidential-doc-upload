@@ -22,12 +22,17 @@ SALES_ROWS = [
     ["Ink", None, 0.25, datetime.datetime(2024, 2, 1, 9, 30), False],
 ]
 LOG_ROWS = [[row] for row in range(app.MAX_SHEET_ROWS + 5)]
+SHEETS = (("Sales", SALES_ROWS), ("Secret", [["hidden text"]]), ("Internal", [["very hidden text"]]),
+          ("Blank", []), ("Log", LOG_ROWS))
+# Sheet states as openpyxl names them, and the matching BOUNDSHEET values.
+HIDDEN_SHEETS = {"Secret": "hidden", "Internal": "veryHidden"}
+XLS_SHEET_VISIBILITY = {"hidden": 1, "veryHidden": 2}
 
 
 def build_xls() -> bytes:
     workbook = xlwt.Workbook()
     date_style = xlwt.easyxf(num_format_str="YYYY-MM-DD HH:MM")
-    for name, rows in (("Sales", SALES_ROWS), ("Secret", [["hidden"]]), ("Blank", []), ("Log", LOG_ROWS)):
+    for name, rows in SHEETS:
         sheet = workbook.add_sheet(name)
         for row_index, row in enumerate(rows):
             for column, value in enumerate(row):
@@ -35,8 +40,8 @@ def build_xls() -> bytes:
                     sheet.write(row_index, column, value, date_style)
                 elif value is not None:
                     sheet.write(row_index, column, value)
-        if name == "Secret":
-            sheet.visibility = app.XLS_HIDDEN_SHEET
+        if name in HIDDEN_SHEETS:
+            sheet.visibility = XLS_SHEET_VISIBILITY[HIDDEN_SHEETS[name]]
     output = io.BytesIO()
     workbook.save(output)
     return output.getvalue()
@@ -45,12 +50,12 @@ def build_xls() -> bytes:
 def build_xlsx() -> bytes:
     workbook = Workbook()
     workbook.remove(workbook.active)
-    for name, rows in (("Sales", SALES_ROWS), ("Secret", [["hidden"]]), ("Blank", []), ("Log", LOG_ROWS)):
+    for name, rows in SHEETS:
         sheet = workbook.create_sheet(name)
         for row in rows:
             sheet.append(row)
-        if name == "Secret":
-            sheet.sheet_state = "hidden"
+        if name in HIDDEN_SHEETS:
+            sheet.sheet_state = HIDDEN_SHEETS[name]
     output = io.BytesIO()
     workbook.save(output)
     return output.getvalue()
@@ -75,6 +80,16 @@ class XlsTest(unittest.TestCase):
         self.assertIn(f"| {app.MAX_SHEET_ROWS - 1} |", markdown)
         self.assertNotIn(f"| {app.MAX_SHEET_ROWS} |", markdown)
         self.assertEqual(markdown, app.extract(build_xlsx(), "budget.xlsx")["md_content"])
+
+    def test_hidden_and_very_hidden_sheets_are_skipped(self):
+        for filename, data in (("budget.xls", build_xls()), ("budget.xlsx", build_xlsx())):
+            with self.subTest(filename):
+                markdown = app.extract(data, filename)["md_content"]
+
+                self.assertIn("## Sales", markdown)
+                self.assertNotIn("## Secret", markdown)
+                self.assertNotIn("## Internal", markdown)
+                self.assertNotIn("hidden text", markdown)
 
     def test_xls_warnings_stay_off_the_result_stream(self):
         # A size that is not a whole number of sectors makes xlrd warn but

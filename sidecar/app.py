@@ -400,6 +400,9 @@ def _html_table_to_markdown(table_elem) -> str:
 # Matches docling: each sheet as a section, tables from contiguous cell
 # regions, merged cells handled, hidden sheets skipped, max 1000 rows.
 
+XLSX_VISIBLE_SHEET = "visible"
+
+
 def _extract_xlsx(data: bytes) -> dict:
     from openpyxl import load_workbook
 
@@ -408,7 +411,8 @@ def _extract_xlsx(data: bytes) -> dict:
 
     for sheet_name in wb.sheetnames:
         ws = wb[sheet_name]
-        if ws.sheet_state == "hidden":
+        # Skips both hidden and very hidden sheets.
+        if ws.sheet_state != XLSX_VISIBLE_SHEET:
             continue
 
         rows = list(ws.iter_rows(values_only=True, max_row=MAX_SHEET_ROWS))
@@ -443,7 +447,7 @@ def _markdown_table(rows: list) -> str:
 # ── XLS ───────────────────────────────────────────────────────────────────
 # Legacy binary Excel workbooks, rendered with the XLSX rules above.
 
-XLS_HIDDEN_SHEET = 1
+XLS_VISIBLE_SHEET = 0
 ZIP_SIGNATURE = b"PK\x03\x04"
 
 
@@ -460,7 +464,7 @@ def _extract_xls(data: bytes) -> dict:
 
     for index in range(book.nsheets):
         sheet = book.sheet_by_index(index)
-        if sheet.visibility != XLS_HIDDEN_SHEET:
+        if sheet.visibility == XLS_VISIBLE_SHEET:
             rows = [[_xls_cell_value(cell, book.datemode) for cell in sheet.row(row)]
                     for row in range(min(sheet.nrows, MAX_SHEET_ROWS))]
             parts.extend(_sheet_to_markdown(sheet.name, rows))
