@@ -1,5 +1,8 @@
 beautifulsoup4
+lxml
 openpyxl
 pillow
 python-docx
 python-pptx
+striprtf
+xlrd

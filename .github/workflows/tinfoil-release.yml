@@ -46,6 +46,9 @@ jobs:
               /usr/local/go/bin/go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
             '
 
+      - name: Test the document parser
+        run: docker build --target sidecar-test .
+
   build:
     needs: security
     runs-on: ubuntu-latest

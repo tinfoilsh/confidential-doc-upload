@@ -13,7 +13,7 @@ import (
 )
 
 func TestSafeExtension(t *testing.T) {
-	for _, extension := range []string{".pdf", ".docx", ".xlsx", ".jpeg"} {
+	for _, extension := range []string{".pdf", ".docx", ".xlsx", ".jpeg", ".xls", ".odt", ".ods", ".odp", ".epub", ".rtf"} {
 		if !safeExtension(extension) {
 			t.Errorf("safeExtension(%q) = false", extension)
 		}

@@ -37,6 +37,15 @@ RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -buildvcs=false -o /app/bin/r
 RUN CGO_ENABLED=1 go build -mod=readonly -trimpath -buildvcs=false -o /app/bin/pdfparser -ldflags="-s -w -buildid=" ./cmd/pdfparser && \
 	chmod 0500 /app/bin/pdfparser /app/bin/parserd /app/bin/sandbox-exec
 
+# Document parser tests on the runtime's Python and locked libraries. Only
+# `docker build --target sidecar-test .` builds this stage.
+FROM python:3.12.14-alpine@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111 AS sidecar-test
+COPY sidecar/requirements.lock sidecar/requirements-test.lock /tmp/
+RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes \
+	-r /tmp/requirements.lock -r /tmp/requirements-test.lock
+COPY sidecar/ /src/
+RUN python -B -m unittest discover -s /src -v
+
 # Stage 3: Runtime. The same immutable image runs either the secret-bearing
 # router or the networkless parser broker, selected by the deployment command.
 FROM python:3.12.14-alpine@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111
@@ -52,7 +61,7 @@ COPY sidecar/requirements.lock /tmp/requirements.lock
 # arrives, so a missing package would otherwise pass health checks and fail
 # uploads instead of the build.
 RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements.lock && \
-	python -B -c "import bs4, docx, openpyxl, PIL, pptx" && \
+	python -B -c "import bs4, docx, lxml, openpyxl, PIL, pptx, striprtf, xlrd" && \
 	python -m pip uninstall --yes pip && \
     rm /tmp/requirements.lock
 
