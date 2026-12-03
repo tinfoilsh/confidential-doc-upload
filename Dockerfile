@@ -61,7 +61,7 @@ COPY sidecar/requirements.lock /tmp/requirements.lock
 # arrives, so a missing package would otherwise pass health checks and fail
 # uploads instead of the build.
 RUN python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements.lock && \
-	python -B -c "import bs4, docx, openpyxl, PIL, pptx, xlrd" && \
+	python -B -c "import bs4, docx, lxml, openpyxl, PIL, pptx, xlrd" && \
 	python -m pip uninstall --yes pip && \
     rm /tmp/requirements.lock
 

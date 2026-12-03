@@ -10,13 +10,27 @@ import argparse
 import base64
 import ctypes
 import csv
+import functools
 import io
 import json
 import os
+import re
 import sys
+import zipfile
 from pathlib import Path
 
 MAX_SHEET_ROWS = 1000
+# The widest grid Excel and LibreOffice support. OpenDocument tables repeat
+# cells by count, so this bounds how far one repeated cell can expand.
+MAX_SHEET_COLUMNS = 16384
+
+# OpenDocument files are ZIP archives read in memory. To refuse
+# decompression bombs, no member may expand beyond the size of a document the
+# parser accepts directly, and all members read together stay well below the
+# parser's output limit.
+MAX_ARCHIVE_MEMBERS = 10_000
+MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_ARCHIVE_TOTAL_BYTES = 128 * 1024 * 1024
 
 
 def _protect_process() -> None:
@@ -44,6 +58,8 @@ def extract(data: bytes, filename: str) -> dict:
         result = _extract_xlsx(data)
     elif ext == ".xls":
         result = _extract_xls(data)
+    elif ext in (".odt", ".ods", ".odp"):
+        result = _extract_odf(data)
     elif ext == ".csv":
         result = _extract_csv(data)
     elif ext in (".md", ".markdown"):
@@ -487,7 +503,264 @@ def _extract_csv(data: bytes) -> dict:
     return {"format": "csv", "md_content": "\n".join(md_rows)}
 
 
+# ── OpenDocument ──────────────────────────────────────────────────────────
+# Reads content.xml: text documents like DOCX (headings, paragraphs, lists,
+# tables), spreadsheets like XLSX, and presentations like PPTX.
+
+ODF_NAMESPACES = {
+    "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
+    "style": "urn:oasis:names:tc:opendocument:xmlns:style:1.0",
+    "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+    "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
+    "draw": "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0",
+    "presentation": "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0",
+}
+ODF_WHITESPACE = re.compile(r"[ \t\r\n]+")
+
+
+@functools.cache
+def _odf(name: str) -> str:
+    """Return the Clark-notation name of a prefixed ODF tag or attribute."""
+    prefix, local = name.split(":")
+    return f"{{{ODF_NAMESPACES[prefix]}}}{local}"
+
+
+def _extract_odf(data: bytes) -> dict:
+    content = _parse_xml(_Archive(data).read("content.xml"))
+    body = content.find(_odf("office:body"))
+    if body is None:
+        raise ValueError("OpenDocument content has no body")
+
+    text = body.find(_odf("office:text"))
+    if text is not None:
+        parts = []
+        _odf_blocks(text, parts)
+        return {"format": "odt", "md_content": "\n\n".join(parts)}
+
+    spreadsheet = body.find(_odf("office:spreadsheet"))
+    if spreadsheet is not None:
+        return {"format": "ods", "md_content": _odf_spreadsheet(content, spreadsheet)}
+
+    presentation = body.find(_odf("office:presentation"))
+    if presentation is not None:
+        return {"format": "odp", "md_content": _odf_presentation(presentation)}
+
+    raise ValueError("unsupported OpenDocument type")
+
+
+def _odf_blocks(element, parts: list, list_level: int = -1) -> None:
+    """Append the Markdown blocks inside element, in document order."""
+    for child in element:
+        tag = child.tag
+        if tag in (_odf("text:p"), _odf("text:h")):
+            text = _odf_text(child).strip()
+            if not text:
+                continue
+            if list_level >= 0:
+                parts.append(f"{'  ' * list_level}- {text}")
+            elif tag == _odf("text:h"):
+                level = _bounded_int(child.get(_odf("text:outline-level")), 1, 6)
+                parts.append(f"{'#' * level} {text}")
+            else:
+                parts.append(text)
+        elif tag == _odf("text:list"):
+            _odf_blocks(child, parts, list_level + 1)
+        elif tag == _odf("table:table"):
+            rows = _odf_table_rows(child)
+            if rows:
+                parts.append(_markdown_table(rows))
+        # Deleted tracked changes, comments, and footnotes are not body text.
+        elif tag not in (_odf("text:tracked-changes"), _odf("office:annotation"),
+                         _odf("text:note")):
+            _odf_blocks(child, parts, list_level)
+
+
+def _odf_text(element) -> str:
+    """Return the text of one paragraph, collapsing XML whitespace as ODF does."""
+    parts = [ODF_WHITESPACE.sub(" ", element.text or "")]
+    for child in element:
+        tag = child.tag
+        if tag == _odf("text:s"):
+            parts.append(" ")
+        elif tag == _odf("text:tab"):
+            parts.append("\t")
+        elif tag == _odf("text:line-break"):
+            parts.append("\n")
+        # Numbering labels, footnotes, comments, and anchored drawings are not
+        # part of the paragraph's own text.
+        elif tag not in (_odf("text:number"), _odf("text:note"), _odf("office:annotation"),
+                         _odf("draw:frame"), _odf("draw:custom-shape"), _odf("draw:g")):
+            parts.append(_odf_text(child))
+        parts.append(ODF_WHITESPACE.sub(" ", child.tail or ""))
+    return "".join(parts)
+
+
+def _odf_table_rows(table) -> list:
+    """Return a table's rows with None for blank cells.
+
+    Spreadsheets repeat blank rows and cells by count to fill the whole grid,
+    so trailing blanks are dropped and repeats expand only within the sheet
+    caps.
+    """
+    rows = []
+    blank_rows = 0
+    for row in _odf_rows(table):
+        cells = []
+        blank_cells = 0
+        for cell in row:
+            if cell.tag not in (_odf("table:table-cell"), _odf("table:covered-table-cell")):
+                continue
+            repeat = _bounded_int(cell.get(_odf("table:number-columns-repeated")), 1, MAX_SHEET_COLUMNS)
+            paragraphs = []
+            _odf_blocks(cell, paragraphs)
+            text = " ".join(paragraphs).replace("\n", " ")
+            if not text:
+                blank_cells += repeat
+                continue
+            cells.extend([None] * min(blank_cells, MAX_SHEET_COLUMNS - len(cells)))
+            cells.extend([text] * min(repeat, MAX_SHEET_COLUMNS - len(cells)))
+            blank_cells = 0
+
+        repeat = _bounded_int(row.get(_odf("table:number-rows-repeated")), 1, MAX_SHEET_ROWS)
+        if not cells:
+            blank_rows += repeat
+            continue
+        rows.extend([] for _ in range(min(blank_rows, MAX_SHEET_ROWS - len(rows))))
+        rows.extend(cells for _ in range(min(repeat, MAX_SHEET_ROWS - len(rows))))
+        blank_rows = 0
+        if len(rows) >= MAX_SHEET_ROWS:
+            break
+
+    width = max((len(row) for row in rows), default=0)
+    return [row + [None] * (width - len(row)) for row in rows]
+
+
+def _odf_rows(element):
+    for child in element:
+        if child.tag == _odf("table:table-row"):
+            yield child
+        elif child.tag in (_odf("table:table-header-rows"), _odf("table:table-rows"),
+                           _odf("table:table-row-group")):
+            yield from _odf_rows(child)
+
+
+def _odf_spreadsheet(content, spreadsheet) -> str:
+    hidden_styles = set()
+    styles = content.find(_odf("office:automatic-styles"))
+    if styles is not None:
+        for style in styles:
+            properties = style.find(_odf("style:table-properties"))
+            if properties is not None and properties.get(_odf("table:display")) == "false":
+                hidden_styles.add(style.get(_odf("style:name")))
+
+    parts = []
+    for table in spreadsheet.iterchildren(_odf("table:table")):
+        if table.get(_odf("table:style-name")) in hidden_styles:
+            continue
+        parts.extend(_sheet_to_markdown(table.get(_odf("table:name"), ""), _odf_table_rows(table)))
+    return "\n\n".join(parts)
+
+
+def _odf_presentation(presentation) -> str:
+    parts = []
+
+    for i, page in enumerate(presentation.iterchildren(_odf("draw:page"))):
+        slide_parts = [f"## Slide {i + 1}"]
+
+        title = next((shape for shape in page
+                      if shape.get(_odf("presentation:class")) == "title"), None)
+        if title is not None:
+            title_parts = []
+            _odf_blocks(title, title_parts)
+            if title_parts:
+                slide_parts.append(f"### {' '.join(title_parts)}")
+
+        for shape in page:
+            if shape is not title and shape.tag != _odf("presentation:notes"):
+                _odp_shape(shape, slide_parts)
+
+        notes = page.find(_odf("presentation:notes"))
+        if notes is not None:
+            note_parts = []
+            for frame in notes.iterchildren(_odf("draw:frame")):
+                if frame.get(_odf("presentation:class")) == "notes":
+                    _odf_blocks(frame, note_parts)
+            notes_text = "\n".join(note_parts)
+            if notes_text:
+                slide_parts.append(f"> Notes: {notes_text}")
+
+        parts.append("\n\n".join(slide_parts))
+
+    return "\n\n---\n\n".join(parts)
+
+
+def _odp_shape(shape, slide_parts: list) -> None:
+    if shape.tag == _odf("draw:g"):
+        for child in shape:
+            _odp_shape(child, slide_parts)
+        return
+    # A frame's first child is its content; later children are fallbacks, such
+    # as the preview image LibreOffice stores after a table.
+    if shape.tag == _odf("draw:frame") and len(shape) and shape[0].tag == _odf("draw:image"):
+        slide_parts.append("[Image]")
+        return
+    _odf_blocks(shape, slide_parts)
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────
+
+class ArchiveLimitError(ValueError):
+    """An archive exceeds a size, member-count, or compression limit."""
+
+
+class _Archive:
+    """An untrusted ZIP archive whose members are read only into memory."""
+
+    def __init__(self, data: bytes):
+        # zipfile reads the whole central directory here, which the input-size
+        # limit already bounds.
+        self._zip = zipfile.ZipFile(io.BytesIO(data))
+        if len(self._zip.infolist()) > MAX_ARCHIVE_MEMBERS:
+            raise ArchiveLimitError("archive has too many members")
+        self._remaining = MAX_ARCHIVE_TOTAL_BYTES
+
+    def __contains__(self, name: str) -> bool:
+        try:
+            self._zip.getinfo(name)
+        except KeyError:
+            return False
+        return True
+
+    def read(self, name: str) -> bytes:
+        info = self._zip.getinfo(name)
+        # OpenDocument allows only these methods. zipfile decompresses
+        # the others without an output bound.
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ArchiveLimitError("archive member uses an unsupported compression method")
+        limit = min(MAX_ARCHIVE_MEMBER_BYTES, self._remaining)
+        if info.file_size > limit:
+            raise ArchiveLimitError("archive member is too large")
+        with self._zip.open(info) as member:
+            content = member.read(limit + 1)
+        if len(content) > limit:
+            raise ArchiveLimitError("archive member is too large")
+        self._remaining -= len(content)
+        return content
+
+
+def _parse_xml(data: bytes):
+    from lxml import etree
+
+    parser = etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True,
+                             remove_comments=True, remove_pis=True)
+    return etree.fromstring(data, parser)
+
+
+def _bounded_int(value: str | None, minimum: int, maximum: int) -> int:
+    try:
+        return min(max(int(value), minimum), maximum)
+    except (TypeError, ValueError):
+        return minimum
 
 def _detect_ext(filename: str | None) -> str:
     if not filename:

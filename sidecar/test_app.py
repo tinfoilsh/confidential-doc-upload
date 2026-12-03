@@ -3,7 +3,9 @@ import io
 import os
 import sys
 import tempfile
+import tracemalloc
 import unittest
+import zipfile
 
 import xlwt
 from openpyxl import Workbook
@@ -109,6 +111,234 @@ class XlsTest(unittest.TestCase):
         for filename, data in cases.items():
             with self.subTest(filename), self.assertRaises(Exception):
                 app.extract(data, filename)
+
+
+ODF_CONTENT = """<?xml version="1.0" encoding="UTF-8"?>
+{doctype}<office:document-content
+ xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+ xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+ xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+ xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+ xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+ xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
+ xmlns:xlink="http://www.w3.org/1999/xlink" office:version="1.3">
+<office:automatic-styles>{styles}</office:automatic-styles>
+<office:body>{body}</office:body>
+</office:document-content>"""
+
+MEBIBYTE = 1024 * 1024
+# Refusing a bomb must not decompress it, so the traced peak stays far below
+# the archive caps.
+MAX_REFUSAL_PEAK_BYTES = 8 * MEBIBYTE
+
+
+def build_zip(members: dict, compression: int = zipfile.ZIP_DEFLATED) -> bytes:
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as archive:
+        for name, content in members.items():
+            method = zipfile.ZIP_STORED if name == "mimetype" else compression
+            archive.writestr(name, content, compress_type=method)
+    return output.getvalue()
+
+
+def build_odf(kind: str, body: str, styles: str = "", doctype: str = "", **members) -> bytes:
+    content = ODF_CONTENT.format(doctype=doctype, styles=styles, body=body)
+    return build_zip({
+        "mimetype": f"application/vnd.oasis.opendocument.{kind}",
+        "content.xml": content,
+        **members,
+    })
+
+
+class OpenDocumentTest(unittest.TestCase):
+    def test_text_document(self):
+        body = """<office:text>
+<text:tracked-changes><text:changed-region text:id="c1"><text:deletion><text:p>Deleted draft</text:p></text:deletion></text:changed-region></text:tracked-changes>
+<text:h text:outline-level="1">Quarterly
+  <text:span>Report</text:span></text:h>
+<text:p>Revenue grew 12%<text:s text:c="3"/>this
+  quarter.<text:note text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>Audited.</text:p></text:note-body></text:note></text:p>
+<text:p/>
+<text:h text:outline-level="2">Highlights</text:h>
+<text:list>
+<text:list-item><text:p>New customers</text:p>
+<text:list><text:list-item><text:p>Europe</text:p></text:list-item></text:list>
+</text:list-item>
+<text:list-item><text:p>Lower costs</text:p></text:list-item>
+</text:list>
+<text:section text:name="Appendix">
+<table:table table:name="Sales">
+<table:table-column table:number-columns-repeated="2"/>
+<table:table-header-rows><table:table-row><table:table-cell><text:p>Region</text:p></table:table-cell><table:table-cell><text:p>Sales</text:p></table:table-cell></table:table-row></table:table-header-rows>
+<table:table-row><table:table-cell><text:p>EU</text:p></table:table-cell><table:table-cell><text:p>40</text:p><office:annotation><text:p>Check this</text:p></office:annotation></table:table-cell></table:table-row>
+</table:table>
+</text:section>
+</office:text>"""
+
+        result = app.extract(build_odf("text", body), "report.odt")
+
+        self.assertEqual(result["format"], "odt")
+        self.assertEqual(result["md_content"],
+                         "# Quarterly Report\n\n"
+                         "Revenue grew 12% this quarter.\n\n"
+                         "## Highlights\n\n"
+                         "- New customers\n\n"
+                         "  - Europe\n\n"
+                         "- Lower costs\n\n"
+                         "| Region | Sales |\n"
+                         "| --- | --- |\n"
+                         "| EU | 40 |")
+
+    def test_presentation(self):
+        body = """<office:presentation>
+<draw:page draw:name="page1">
+<draw:frame presentation:class="title"><draw:text-box><text:p>Welcome</text:p></draw:text-box></draw:frame>
+<draw:frame presentation:class="outline"><draw:text-box><text:list><text:list-item><text:p>Agenda</text:p><text:list><text:list-item><text:p>Intro</text:p></text:list-item></text:list></text:list-item></text:list></draw:text-box></draw:frame>
+<draw:frame><draw:image xlink:href="Pictures/photo.png"/></draw:frame>
+<presentation:notes><draw:page-thumbnail/><draw:frame presentation:class="notes"><draw:text-box><text:p>Speak slowly</text:p></draw:text-box></draw:frame><draw:frame presentation:class="page-number"><draw:text-box><text:p>1</text:p></draw:text-box></draw:frame></presentation:notes>
+</draw:page>
+<draw:page draw:name="page2">
+<draw:custom-shape><text:p>Callout</text:p></draw:custom-shape>
+<draw:frame presentation:class="title"><draw:text-box><text:p>Numbers</text:p></draw:text-box></draw:frame>
+<draw:frame><table:table><table:table-row><table:table-cell><text:p>Q1</text:p></table:table-cell><table:table-cell><text:p>Q2</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell><text:p>10</text:p></table:table-cell><table:table-cell><text:p>20</text:p></table:table-cell></table:table-row></table:table><draw:image xlink:href="Pictures/TablePreview1.svm"/></draw:frame>
+</draw:page>
+</office:presentation>"""
+
+        result = app.extract(build_odf("presentation", body), "deck.odp")
+
+        self.assertEqual(result["format"], "odp")
+        self.assertEqual(result["md_content"],
+                         "## Slide 1\n\n"
+                         "### Welcome\n\n"
+                         "- Agenda\n\n"
+                         "  - Intro\n\n"
+                         "[Image]\n\n"
+                         "> Notes: Speak slowly\n\n"
+                         "---\n\n"
+                         "## Slide 2\n\n"
+                         "### Numbers\n\n"
+                         "Callout\n\n"
+                         "| Q1 | Q2 |\n"
+                         "| --- | --- |\n"
+                         "| 10 | 20 |")
+
+    def test_xml_entities_are_not_expanded(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as secret:
+            secret.write("local file contents")
+        self.addCleanup(os.unlink, secret.name)
+        doctype = (f'<!DOCTYPE office:document-content [<!ENTITY inner "expanded entity">'
+                   f'<!ENTITY outer SYSTEM "file://{secret.name}">]>\n')
+        body = "<office:text><text:p>A &inner; B &outer; C</text:p></office:text>"
+
+        markdown = app.extract(build_odf("text", body, doctype=doctype), "entities.odt")["md_content"]
+
+        self.assertNotIn("expanded entity", markdown)
+        self.assertNotIn("local file contents", markdown)
+
+    def test_ods_sheets_skip_hidden_empty_and_filler_cells(self):
+        styles = ('<style:style style:name="ta1" style:family="table">'
+                  '<style:table-properties table:display="true"/></style:style>'
+                  '<style:style style:name="ta2" style:family="table">'
+                  '<style:table-properties table:display="false"/></style:style>')
+        body = """<office:spreadsheet>
+<table:table table:name="Budget" table:style-name="ta1">
+<table:table-column table:number-columns-repeated="16384"/>
+<table:table-row><table:table-cell><text:p>Item</text:p></table:table-cell><table:table-cell><text:p>Cost</text:p></table:table-cell><table:table-cell table:number-columns-repeated="16382"/></table:table-row>
+<table:table-row><table:table-cell><text:p>Rent</text:p></table:table-cell><table:table-cell office:value-type="currency" office:value="1200"><text:p>$1,200.00</text:p></table:table-cell><table:table-cell table:number-columns-repeated="16382"/></table:table-row>
+<table:table-row><table:table-cell table:number-columns-repeated="16384"/></table:table-row>
+<table:table-row><table:table-cell><text:p>Total</text:p></table:table-cell><table:table-cell/><table:table-cell><text:p>1200</text:p></table:table-cell><table:table-cell table:number-columns-repeated="16381"/></table:table-row>
+<table:table-row table:number-rows-repeated="1048572"><table:table-cell table:number-columns-repeated="16384"/></table:table-row>
+</table:table>
+<table:table table:name="Secret" table:style-name="ta2"><table:table-row><table:table-cell><text:p>hidden</text:p></table:table-cell></table:table-row></table:table>
+<table:table table:name="Empty" table:style-name="ta1"><table:table-row table:number-rows-repeated="1048576"><table:table-cell table:number-columns-repeated="16384"/></table:table-row></table:table>
+<table:table table:name="Notes" table:style-name="ta1"><table:table-row><table:table-cell><text:p>Done</text:p><office:annotation><text:p>private comment</text:p></office:annotation></table:table-cell></table:table-row></table:table>
+</office:spreadsheet>"""
+
+        result = app.extract(build_odf("spreadsheet", body, styles), "budget.ods")
+
+        self.assertEqual(result["format"], "ods")
+        self.assertEqual(result["md_content"],
+                         "## Budget\n\n"
+                         "| Item | Cost |  |\n"
+                         "| --- | --- | --- |\n"
+                         "| Rent | $1,200.00 |  |\n"
+                         "|  |  |  |\n"
+                         "| Total |  | 1200 |\n\n"
+                         "## Notes\n\n"
+                         "| Done |\n"
+                         "| --- |")
+
+    def test_ods_repeated_rows_stop_at_row_cap(self):
+        repeat = app.MAX_SHEET_ROWS * 4 // 5
+        body = ('<office:spreadsheet><table:table table:name="Log">'
+                f'<table:table-row table:number-rows-repeated="{repeat}"><table:table-cell><text:p>y</text:p>'
+                '</table:table-cell></table:table-row>'
+                f'<table:table-row table:number-rows-repeated="{repeat}"><table:table-cell><text:p>z</text:p>'
+                '</table:table-cell></table:table-row></table:table></office:spreadsheet>')
+
+        markdown = app.extract(build_odf("spreadsheet", body), "log.ods")["md_content"]
+
+        self.assertEqual(markdown.count("| y |"), repeat)
+        self.assertEqual(markdown.count("| z |"), app.MAX_SHEET_ROWS - repeat)
+
+    def test_ods_repeated_cells_stop_at_column_cap(self):
+        repeat = app.MAX_SHEET_COLUMNS * 4 // 5
+        body = ('<office:spreadsheet><table:table table:name="Wide"><table:table-row>'
+                f'<table:table-cell table:number-columns-repeated="{repeat}"><text:p>x</text:p></table:table-cell>'
+                f'<table:table-cell table:number-columns-repeated="{repeat}"><text:p>w</text:p></table:table-cell>'
+                '</table:table-row></table:table></office:spreadsheet>')
+
+        markdown = app.extract(build_odf("spreadsheet", body), "wide.ods")["md_content"]
+
+        header = markdown.splitlines()[2]
+        self.assertEqual(header.count("x"), repeat)
+        self.assertEqual(header.count("w"), app.MAX_SHEET_COLUMNS - repeat)
+
+    def test_corrupt_documents_raise(self):
+        odt = build_odf("text", "<office:text><text:p>Hello</text:p></office:text>")
+        cases = {
+            "truncated.odt": odt[: len(odt) // 2],
+            "malformed.ods": build_zip({"content.xml": "<office:document-content><unclosed>"}),
+            "missing-content.odp": build_zip({"mimetype": "application/vnd.oasis.opendocument.presentation"}),
+        }
+        for filename, data in cases.items():
+            with self.subTest(filename), self.assertRaises(Exception):
+                app.extract(data, filename)
+
+
+class ArchiveLimitTest(unittest.TestCase):
+    def test_decompression_bomb_is_refused_without_inflating(self):
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+            with archive.open("content.xml", "w") as member:
+                chunk = b" " * MEBIBYTE
+                for _ in range(app.MAX_ARCHIVE_MEMBER_BYTES // MEBIBYTE + 1):
+                    member.write(chunk)
+        bomb = output.getvalue()
+
+        tracemalloc.start()
+        try:
+            with self.assertRaises(app.ArchiveLimitError):
+                app.extract(bomb, "bomb.odt")
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, MAX_REFUSAL_PEAK_BYTES)
+
+    def test_archive_with_too_many_members_is_refused(self):
+        members = {f"Pictures/{index}.png": b"" for index in range(app.MAX_ARCHIVE_MEMBERS)}
+        data = build_odf("text", "<office:text><text:p>Hello</text:p></office:text>", **members)
+
+        with self.assertRaises(app.ArchiveLimitError):
+            app.extract(data, "crowded.odt")
+
+    def test_unsupported_compression_is_refused(self):
+        data = build_zip({"content.xml": ODF_CONTENT.format(
+            doctype="", styles="", body="<office:text><text:p>Hello</text:p></office:text>")},
+            compression=zipfile.ZIP_BZIP2)
+
+        with self.assertRaises(app.ArchiveLimitError):
+            app.extract(data, "bzip2.odt")
 
 
 if __name__ == "__main__":
