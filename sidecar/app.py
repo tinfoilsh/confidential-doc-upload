@@ -1,9 +1,9 @@
 """Single-document parser for non-PDF formats.
 
 PDF extraction is handled by the Go pdfparser binary.
-This process handles one DOCX, PPTX, HTML, XLSX, CSV, Markdown, image, or text
-document from stdin and exits. sandbox-exec installs its kernel restrictions
-before the Python interpreter starts.
+This process handles one DOCX, PPTX, HTML, XLSX, XLS, OpenDocument, EPUB, RTF,
+CSV, Markdown, image, or text document from stdin and exits. sandbox-exec
+installs its kernel restrictions before the Python interpreter starts.
 """
 
 import argparse
