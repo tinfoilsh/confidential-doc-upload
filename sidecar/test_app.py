@@ -295,6 +295,48 @@ class OpenDocumentTest(unittest.TestCase):
         self.assertEqual(header.count("x"), repeat)
         self.assertEqual(header.count("w"), app.MAX_SHEET_COLUMNS - repeat)
 
+    def test_expanding_documents_are_refused_before_rendering(self):
+        long_text = "a" * 1024
+        long_cells = ('<table:table-row table:number-rows-repeated="1000">'
+                      f'<table:table-cell table:number-columns-repeated="100"><text:p>{long_text}</text:p>'
+                      '</table:table-cell></table:table-row>')
+        padded_rows = ('<table:table-row table:number-rows-repeated="100">'
+                       '<table:table-cell><text:p>x</text:p></table:table-cell>'
+                       '<table:table-cell table:number-columns-repeated="16000"/>'
+                       '<table:table-cell><text:p>y</text:p></table:table-cell></table:table-row>')
+        short_rows = ('<table:table-row><table:table-cell><text:p>x</text:p></table:table-cell>'
+                      '<table:table-cell table:number-columns-repeated="16000"/>'
+                      '<table:table-cell><text:p>y</text:p></table:table-cell></table:table-row>'
+                      '<table:table-row table:number-rows-repeated="999"><table:table-cell><text:p>z</text:p>'
+                      '</table:table-cell></table:table-row>')
+        sheet = ('<table:table table:name="Sheet"><table:table-row table:number-rows-repeated="10">'
+                 f'<table:table-cell table:number-columns-repeated="20"><text:p>{long_text}</text:p>'
+                 '</table:table-cell></table:table-row></table:table>')
+        depth = 60
+        nested_list = ("<text:list><text:list-item>" * depth + "<text:p>x</text:p>" * 10_000
+                       + "</text:list-item></text:list>" * depth)
+        cases = {
+            "repeated long cells": build_odf(
+                "spreadsheet", f'<office:spreadsheet><table:table table:name="Long">{long_cells}</table:table></office:spreadsheet>'),
+            "rows padded with blank cells": build_odf(
+                "spreadsheet", f'<office:spreadsheet><table:table table:name="Wide">{padded_rows}</table:table></office:spreadsheet>'),
+            "short rows padded to the widest row": build_odf(
+                "spreadsheet", f'<office:spreadsheet><table:table table:name="Ragged">{short_rows}</table:table></office:spreadsheet>'),
+            "many sheets each under the limit": build_odf(
+                "spreadsheet", f"<office:spreadsheet>{sheet * 8}</office:spreadsheet>"),
+            "deeply indented list items": build_odf("text", f"<office:text>{nested_list}</office:text>"),
+        }
+        for name, data in cases.items():
+            with self.subTest(name), mock.patch.object(app, "MAX_MARKDOWN_CHARS", MEBIBYTE):
+                tracemalloc.start()
+                try:
+                    with self.assertRaises(app.MarkdownLimitError):
+                        app.extract(data, "expanding.ods")
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, MAX_REFUSAL_PEAK_BYTES)
+
     def test_corrupt_documents_raise(self):
         odt = build_odf("text", "<office:text><text:p>Hello</text:p></office:text>")
         cases = {

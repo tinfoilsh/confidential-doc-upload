@@ -34,6 +34,12 @@ MAX_ARCHIVE_MEMBERS = 10_000
 MAX_ARCHIVE_MEMBER_BYTES = 64 * 1024 * 1024
 MAX_ARCHIVE_TOTAL_BYTES = 128 * 1024 * 1024
 
+# OpenDocument repeats cells and rows by count, so a few bytes can describe a
+# huge table. Such a document is refused before its Markdown grows past this
+# many characters, well below the parser's output limit.
+MAX_MARKDOWN_CHARS = 64 * 1024 * 1024
+MARKDOWN_CELL_SEPARATOR = " | "
+
 
 def _protect_process() -> None:
     """Prevent same-UID processes from reading this parser through procfs."""
@@ -428,9 +434,9 @@ def _markdown_table(rows: list) -> str:
     md_rows = []
     for i, row in enumerate(rows):
         cells = [str(c) if c is not None else "" for c in row]
-        md_rows.append("| " + " | ".join(cells) + " |")
+        md_rows.append("| " + MARKDOWN_CELL_SEPARATOR.join(cells) + " |")
         if i == 0:
-            md_rows.append("| " + " | ".join("---" for _ in row) + " |")
+            md_rows.append("| " + MARKDOWN_CELL_SEPARATOR.join("---" for _ in row) + " |")
     return "\n".join(md_rows)
 
 
@@ -537,24 +543,26 @@ def _extract_odf(data: bytes) -> dict:
     if body is None:
         raise ValueError("OpenDocument content has no body")
 
+    budget = _MarkdownBudget()
+
     text = body.find(_odf("office:text"))
     if text is not None:
         parts = []
-        _odf_blocks(text, parts)
+        _odf_blocks(text, parts, budget)
         return {"format": "odt", "md_content": "\n\n".join(parts)}
 
     spreadsheet = body.find(_odf("office:spreadsheet"))
     if spreadsheet is not None:
-        return {"format": "ods", "md_content": _odf_spreadsheet(content, spreadsheet)}
+        return {"format": "ods", "md_content": _odf_spreadsheet(content, spreadsheet, budget)}
 
     presentation = body.find(_odf("office:presentation"))
     if presentation is not None:
-        return {"format": "odp", "md_content": _odf_presentation(presentation)}
+        return {"format": "odp", "md_content": _odf_presentation(presentation, budget)}
 
     raise ValueError("unsupported OpenDocument type")
 
 
-def _odf_blocks(element, parts: list, list_level: int = -1) -> None:
+def _odf_blocks(element, parts: list, budget, list_level: int = -1) -> None:
     """Append the Markdown blocks inside element, in document order."""
     for child in element:
         tag = child.tag
@@ -563,22 +571,24 @@ def _odf_blocks(element, parts: list, list_level: int = -1) -> None:
             if not text:
                 continue
             if list_level >= 0:
-                parts.append(f"{'  ' * list_level}- {text}")
+                block = f"{'  ' * list_level}- {text}"
             elif tag == _odf("text:h"):
                 level = _bounded_int(child.get(_odf("text:outline-level")), 1, 6)
-                parts.append(f"{'#' * level} {text}")
+                block = f"{'#' * level} {text}"
             else:
-                parts.append(text)
+                block = text
+            budget.spend(len(block))
+            parts.append(block)
         elif tag == _odf("text:list"):
-            _odf_blocks(child, parts, list_level + 1)
+            _odf_blocks(child, parts, budget, list_level + 1)
         elif tag == _odf("table:table"):
-            rows = _odf_table_rows(child)
+            rows = _odf_table_rows(child, budget)
             if rows:
                 parts.append(_markdown_table(rows))
         # Deleted tracked changes, comments, and footnotes are not body text.
         elif tag not in (_odf("text:tracked-changes"), _odf("office:annotation"),
                          _odf("text:note")):
-            _odf_blocks(child, parts, list_level)
+            _odf_blocks(child, parts, budget, list_level)
 
 
 def _odf_text(element) -> str:
@@ -601,30 +611,35 @@ def _odf_text(element) -> str:
     return "".join(parts)
 
 
-def _odf_table_rows(table) -> list:
+def _odf_table_rows(table, budget) -> list:
     """Return a table's rows with None for blank cells.
 
     Spreadsheets repeat blank rows and cells by count to fill the whole grid,
     so trailing blanks are dropped and repeats expand only within the sheet
-    caps.
+    caps. Each expanded cell is charged to the budget before it is rendered.
     """
+    separator = len(MARKDOWN_CELL_SEPARATOR)
     rows = []
     blank_rows = 0
     for row in _odf_rows(table):
         cells = []
         blank_cells = 0
+        row_chars = 0
         for cell in row:
             if cell.tag not in (_odf("table:table-cell"), _odf("table:covered-table-cell")):
                 continue
             repeat = _bounded_int(cell.get(_odf("table:number-columns-repeated")), 1, MAX_SHEET_COLUMNS)
             paragraphs = []
-            _odf_blocks(cell, paragraphs)
+            _odf_blocks(cell, paragraphs, budget)
             text = " ".join(paragraphs).replace("\n", " ")
             if not text:
                 blank_cells += repeat
                 continue
-            cells.extend([None] * min(blank_cells, MAX_SHEET_COLUMNS - len(cells)))
-            cells.extend([text] * min(repeat, MAX_SHEET_COLUMNS - len(cells)))
+            blanks = min(blank_cells, MAX_SHEET_COLUMNS - len(cells))
+            copies = min(repeat, MAX_SHEET_COLUMNS - len(cells) - blanks)
+            row_chars += separator * (blanks + copies) + len(text) * copies
+            cells.extend([None] * blanks)
+            cells.extend([text] * copies)
             blank_cells = 0
 
         repeat = _bounded_int(row.get(_odf("table:number-rows-repeated")), 1, MAX_SHEET_ROWS)
@@ -632,12 +647,15 @@ def _odf_table_rows(table) -> list:
             blank_rows += repeat
             continue
         rows.extend([] for _ in range(min(blank_rows, MAX_SHEET_ROWS - len(rows))))
-        rows.extend(cells for _ in range(min(repeat, MAX_SHEET_ROWS - len(rows))))
+        copies = min(repeat, MAX_SHEET_ROWS - len(rows))
+        budget.spend(row_chars * copies)
+        rows.extend(cells for _ in range(copies))
         blank_rows = 0
         if len(rows) >= MAX_SHEET_ROWS:
             break
 
     width = max((len(row) for row in rows), default=0)
+    budget.spend(separator * sum(width - len(row) for row in rows))
     return [row + [None] * (width - len(row)) for row in rows]
 
 
@@ -650,7 +668,7 @@ def _odf_rows(element):
             yield from _odf_rows(child)
 
 
-def _odf_spreadsheet(content, spreadsheet) -> str:
+def _odf_spreadsheet(content, spreadsheet, budget) -> str:
     hidden_styles = set()
     styles = content.find(_odf("office:automatic-styles"))
     if styles is not None:
@@ -663,11 +681,11 @@ def _odf_spreadsheet(content, spreadsheet) -> str:
     for table in spreadsheet.iterchildren(_odf("table:table")):
         if table.get(_odf("table:style-name")) in hidden_styles:
             continue
-        parts.extend(_sheet_to_markdown(table.get(_odf("table:name"), ""), _odf_table_rows(table)))
+        parts.extend(_sheet_to_markdown(table.get(_odf("table:name"), ""), _odf_table_rows(table, budget)))
     return "\n\n".join(parts)
 
 
-def _odf_presentation(presentation) -> str:
+def _odf_presentation(presentation, budget) -> str:
     parts = []
 
     for i, page in enumerate(presentation.iterchildren(_odf("draw:page"))):
@@ -677,20 +695,20 @@ def _odf_presentation(presentation) -> str:
                       if shape.get(_odf("presentation:class")) == "title"), None)
         if title is not None:
             title_parts = []
-            _odf_blocks(title, title_parts)
+            _odf_blocks(title, title_parts, budget)
             if title_parts:
                 slide_parts.append(f"### {' '.join(title_parts)}")
 
         for shape in page:
             if shape is not title and shape.tag != _odf("presentation:notes"):
-                _odp_shape(shape, slide_parts)
+                _odp_shape(shape, slide_parts, budget)
 
         notes = page.find(_odf("presentation:notes"))
         if notes is not None:
             note_parts = []
             for frame in notes.iterchildren(_odf("draw:frame")):
                 if frame.get(_odf("presentation:class")) == "notes":
-                    _odf_blocks(frame, note_parts)
+                    _odf_blocks(frame, note_parts, budget)
             notes_text = "\n".join(note_parts)
             if notes_text:
                 slide_parts.append(f"> Notes: {notes_text}")
@@ -700,17 +718,17 @@ def _odf_presentation(presentation) -> str:
     return "\n\n---\n\n".join(parts)
 
 
-def _odp_shape(shape, slide_parts: list) -> None:
+def _odp_shape(shape, slide_parts: list, budget) -> None:
     if shape.tag == _odf("draw:g"):
         for child in shape:
-            _odp_shape(child, slide_parts)
+            _odp_shape(child, slide_parts, budget)
         return
     # A frame's first child is its content; later children are fallbacks, such
     # as the preview image LibreOffice stores after a table.
     if shape.tag == _odf("draw:frame") and len(shape) and shape[0].tag == _odf("draw:image"):
         slide_parts.append("[Image]")
         return
-    _odf_blocks(shape, slide_parts)
+    _odf_blocks(shape, slide_parts, budget)
 
 
 # ── EPUB ──────────────────────────────────────────────────────────────────
@@ -828,6 +846,22 @@ def _extract_rtf(data: bytes) -> dict:
 
 class ArchiveLimitError(ValueError):
     """An archive exceeds a size, member-count, or compression limit."""
+
+
+class MarkdownLimitError(ValueError):
+    """A document's Markdown would exceed MAX_MARKDOWN_CHARS."""
+
+
+class _MarkdownBudget:
+    """Characters one document's Markdown may still use."""
+
+    def __init__(self):
+        self._remaining = MAX_MARKDOWN_CHARS
+
+    def spend(self, characters: int) -> None:
+        self._remaining -= characters
+        if self._remaining < 0:
+            raise MarkdownLimitError("document Markdown exceeds the size limit")
 
 
 class _Archive:
