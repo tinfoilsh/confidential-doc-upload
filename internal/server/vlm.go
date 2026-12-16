@@ -32,7 +32,10 @@ var (
 	reinitMu       sync.Mutex
 )
 
-const vlmReinitAfter = 5 * time.Minute
+const (
+	vlmReinitAfter    = 5 * time.Minute
+	vlmConnectTimeout = 90 * time.Second
+)
 
 func vlmHealthy() bool { return vlmHealth.Load() }
 
@@ -47,7 +50,7 @@ func setVLMHealth(ok bool) {
 
 // maybeReinitClient asks the tinfoil SDK to reconnect from scratch when the
 // VLM has been unhealthy for vlmReinitAfter.
-func maybeReinitClient(ctx context.Context) {
+func maybeReinitClient() {
 	since := unhealthySince.Load()
 	if since == 0 || time.Since(time.Unix(0, since)) < vlmReinitAfter {
 		return
@@ -59,7 +62,7 @@ func maybeReinitClient(ctx context.Context) {
 	if unhealthySince.Load() == 0 {
 		return
 	}
-	client, err := newTinfoilClient(ctx)
+	client, err := newTinfoilClient()
 	if err != nil {
 		metricVLMReinits.WithLabelValues("error").Inc()
 		slog.Warn("tinfoil re-init failed", "err", err)
@@ -71,7 +74,7 @@ func maybeReinitClient(ctx context.Context) {
 	}
 	tinfoilVLM.Store(client)
 	metricVLMReinits.WithLabelValues("success").Inc()
-	slog.Info("tinfoil client re-initialized", "enclave", client.HTTPClient().BaseURL())
+	slog.Info("tinfoil client re-initialized", "base_url", client.HTTPClient().BaseURL())
 }
 
 const vlmOCRPrompt = "Convert this page to markdown. Do not miss any text and only output the bare markdown!"
@@ -102,7 +105,7 @@ func initTinfoilClient() {
 		slog.Warn("no TINFOIL_API_KEY set, VLM calls will fail")
 		return
 	}
-	client, err := newTinfoilClient(context.Background())
+	client, err := newTinfoilClient()
 	if err != nil {
 		slog.Error("failed to create Tinfoil client", "err", err)
 		return
@@ -112,7 +115,9 @@ func initTinfoilClient() {
 	slog.Info("tinfoil VLM client initialized", "model", vlmModel)
 }
 
-func newTinfoilClient(ctx context.Context) (*tinfoil.OpenAIClient, error) {
+func newTinfoilClient() (*tinfoil.OpenAIClient, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), vlmConnectTimeout)
+	defer cancel()
 	// ATC selects a router and supplies its bundle. The SDK verifies the bundle
 	// locally, then pins TLS to that same verified domain's attested key, so
 	// headers and status codes are protected along with every body.
@@ -128,7 +133,7 @@ func randomCacheSecret() string {
 }
 
 func vlmCall(ctx context.Context, kind, imageB64, prompt string, maxTokens int) (string, error) {
-	maybeReinitClient(ctx)
+	maybeReinitClient()
 	client := tinfoilVLM.Load()
 	if client == nil {
 		metricVLMCalls.WithLabelValues(kind, "transport").Inc()
