@@ -53,8 +53,8 @@ FROM python:3.12.16-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732
 # (CVE-2026-140044), Kerberos (CVE-2026-107364 and others) and zlib
 # (CVE-2026-4738). Drop each pin once the base image includes that version.
 RUN apk add --no-cache --upgrade \
-    busybox=1.37.0-r32 busybox-binsh=1.37.0-r32 ssl_client=1.37.0-r32 \
-    krb5-libs=1.22.3-r0 zlib=1.4-r0
+    busybox=1.37.0-r34 busybox-binsh=1.37.0-r34 ssl_client=1.37.0-r34 \
+    krb5-libs=1.22.4-r0 sqlite-libs=3.54.1-r1 zlib=1.4-r0
 RUN addgroup -S -g 65532 app && \
     adduser -S -D -H -u 65532 -G app app && \
     install -d -o app -g app -m 0750 /run/docparser
