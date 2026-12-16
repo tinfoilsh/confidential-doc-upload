@@ -22,7 +22,7 @@ var (
 	vlmModel = envOr("VLM_MODEL", "gemma4-31b")
 	vlmKey   = envOr("TINFOIL_API_KEY", "")
 
-	tinfoilVLM atomic.Pointer[tinfoil.Client]
+	tinfoilVLM atomic.Pointer[tinfoil.OpenAIClient]
 	// Tracks live VLM connectivity. Seeded true when the connection succeeds.
 	vlmHealth atomic.Bool
 	// unhealthySince (unix-nanos) is set when health flips from true→false,
@@ -34,7 +34,7 @@ var (
 
 const (
 	vlmReinitAfter    = 5 * time.Minute
-	vlmAttestationURL = "https://atc.tinfoil.sh"
+	vlmConnectTimeout = 90 * time.Second
 )
 
 func vlmHealthy() bool { return vlmHealth.Load() }
@@ -74,7 +74,7 @@ func maybeReinitClient() {
 	}
 	tinfoilVLM.Store(client)
 	metricVLMReinits.WithLabelValues("success").Inc()
-	slog.Info("tinfoil client re-initialized", "enclave", client.Enclave())
+	slog.Info("tinfoil client re-initialized", "base_url", client.HTTPClient().BaseURL())
 }
 
 const vlmOCRPrompt = "Convert this page to markdown. Do not miss any text and only output the bare markdown!"
@@ -115,15 +115,13 @@ func initTinfoilClient() {
 	slog.Info("tinfoil VLM client initialized", "model", vlmModel)
 }
 
-func newTinfoilClient() (*tinfoil.Client, error) {
+func newTinfoilClient() (*tinfoil.OpenAIClient, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), vlmConnectTimeout)
+	defer cancel()
 	// ATC selects a router and supplies its bundle. The SDK verifies the bundle
 	// locally, then pins TLS to that same verified domain's attested key, so
 	// headers and status codes are protected along with every body.
-	return tinfoil.NewClientWithOptions(
-		tinfoil.WithAttestationBundleURL(vlmAttestationURL),
-		tinfoil.WithTransport(tinfoil.TransportTLS),
-		tinfoil.WithOpenAIOptions(option.WithAPIKey(vlmKey)),
-	)
+	return tinfoil.NewClient(ctx, option.WithAPIKey(vlmKey))
 }
 
 func randomCacheSecret() string {
