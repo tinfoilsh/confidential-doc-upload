@@ -29,7 +29,38 @@ type PageResult struct {
 
 type ConvertResult struct {
 	MDContent string       `json:"md_content"`
+	PageCount int          `json:"page_count,omitempty"`
 	Pages     []PageResult `json:"pages,omitempty"`
+}
+
+const (
+	pageLabelsParam = "page_labels"
+	pageSeparator   = "\n\n---\n\n"
+	pageLabel       = "[PDF page %d of %d]\n\n"
+)
+
+type conversionOptions struct {
+	pageLabels bool
+}
+
+func (opts conversionOptions) pdfResult(parts []string, pages []PageResult) ConvertResult {
+	result := ConvertResult{PageCount: len(parts), Pages: pages}
+	if !opts.pageLabels {
+		result.MDContent = strings.Join(parts, pageSeparator)
+		return result
+	}
+
+	// Label the physical pages before joining: a page can itself contain Markdown rules.
+	var md strings.Builder
+	for i, part := range parts {
+		if i > 0 {
+			md.WriteString(pageSeparator)
+		}
+		fmt.Fprintf(&md, pageLabel, i+1, len(parts))
+		md.WriteString(part)
+	}
+	result.MDContent = md.String()
+	return result
 }
 
 // mode "text"   (default): text extraction + VLM OCR for scanned pages only. No VLM for born-digital.
@@ -37,7 +68,7 @@ type ConvertResult struct {
 // mode "images":           text where available + page images, no VLM — for vision-capable downstream models.
 // mode "raw":              text layer only, no VLM, no images — fastest possible.
 // mode "vlm":              VLM full-page OCR on every page — highest quality, slowest.
-func convertFile(ctx context.Context, data []byte, filename string, mode string) (ConvertResult, error) {
+func (opts conversionOptions) convertFile(ctx context.Context, data []byte, filename string, mode string) (ConvertResult, error) {
 	t0 := time.Now()
 
 	extracted, err := sidecarExtract(ctx, data, filename)
@@ -61,7 +92,7 @@ func convertFile(ctx context.Context, data []byte, filename string, mode string)
 	}
 
 	// PDF
-	return convertPDF(ctx, data, filename, mode, extracted)
+	return opts.convertPDF(ctx, data, filename, mode, extracted)
 }
 
 func convertImage(ctx context.Context, data []byte, filename string, mode string) (ConvertResult, error) {
@@ -84,7 +115,7 @@ func convertImage(ctx context.Context, data []byte, filename string, mode string
 	return result, nil
 }
 
-func convertPDF(ctx context.Context, data []byte, filename, mode string, extracted ExtractResult) (ConvertResult, error) {
+func (opts conversionOptions) convertPDF(ctx context.Context, data []byte, filename, mode string, extracted ExtractResult) (ConvertResult, error) {
 	t0 := time.Now()
 	nPages := len(extracted.Pages)
 
@@ -117,20 +148,20 @@ func convertPDF(ctx context.Context, data []byte, filename, mode string, extract
 
 	switch mode {
 	case "raw":
-		return convertPDFRaw(nPages, textPages)
+		return opts.convertPDFRaw(nPages, textPages)
 	case "images":
-		return convertPDFImages(ctx, data, filename, nPages, textPages, scannedSet)
+		return opts.convertPDFImages(ctx, data, filename, nPages, textPages, scannedSet)
 	case "vlm":
-		return convertPDFVLM(ctx, data, filename, nPages, t0)
+		return opts.convertPDFVLM(ctx, data, filename, nPages, t0)
 	case "vision":
-		return convertPDFVision(ctx, data, filename, nPages, scannedIdxs, textPages, scannedSet, t0)
+		return opts.convertPDFVision(ctx, data, filename, nPages, scannedIdxs, textPages, scannedSet, t0)
 	default: // "text"
-		return convertPDFText(ctx, data, filename, nPages, scannedIdxs, textPages, t0)
+		return opts.convertPDFText(ctx, data, filename, nPages, scannedIdxs, textPages, t0)
 	}
 }
 
 // mode=images: return text where available + page images, no VLM
-func convertPDFImages(ctx context.Context, data []byte, filename string, nPages int, textPages map[int]string, scannedSet map[int]bool) (ConvertResult, error) {
+func (opts conversionOptions) convertPDFImages(ctx context.Context, data []byte, filename string, nPages int, textPages map[int]string, scannedSet map[int]bool) (ConvertResult, error) {
 	rendered, err := sidecarRender(ctx, data, filename, 100)
 	if err != nil {
 		return ConvertResult{}, fmt.Errorf("render: %w", err)
@@ -153,25 +184,20 @@ func convertPDFImages(ctx context.Context, data []byte, filename string, nPages 
 		})
 	}
 
-	return ConvertResult{
-		MDContent: strings.Join(parts, "\n\n---\n\n"),
-		Pages:     pages,
-	}, nil
+	return opts.pdfResult(parts, pages), nil
 }
 
 // mode=raw: text layer only, no VLM, no rendering — fastest possible
-func convertPDFRaw(nPages int, textPages map[int]string) (ConvertResult, error) {
+func (opts conversionOptions) convertPDFRaw(nPages int, textPages map[int]string) (ConvertResult, error) {
 	var parts []string
 	for i := 1; i <= nPages; i++ {
 		parts = append(parts, textPages[i])
 	}
-	return ConvertResult{
-		MDContent: strings.Join(parts, "\n\n---\n\n"),
-	}, nil
+	return opts.pdfResult(parts, nil), nil
 }
 
 // mode=vlm: Gemma full-page OCR on every page — highest quality
-func convertPDFVLM(ctx context.Context, data []byte, filename string, nPages int, t0 time.Time) (ConvertResult, error) {
+func (opts conversionOptions) convertPDFVLM(ctx context.Context, data []byte, filename string, nPages int, t0 time.Time) (ConvertResult, error) {
 	rendered, err := sidecarRender(ctx, data, filename, 150)
 	if err != nil {
 		return ConvertResult{}, fmt.Errorf("render: %w", err)
@@ -209,14 +235,12 @@ func convertPDFVLM(ctx context.Context, data []byte, filename string, nPages int
 	slog.Info("processed", "file", filename, "pages", nPages,
 		"mode", "vlm", "elapsed", time.Since(t0).Seconds())
 
-	return ConvertResult{
-		MDContent: strings.Join(parts, "\n\n---\n\n"),
-	}, nil
+	return opts.pdfResult(parts, nil), nil
 }
 
 // mode=text (default): text extraction for born-digital, VLM OCR for scanned only.
 // No VLM calls for born-digital pages — fast for native PDFs.
-func convertPDFText(ctx context.Context, data []byte, filename string, nPages int, scannedIdxs []int, textPages map[int]string, t0 time.Time) (ConvertResult, error) {
+func (opts conversionOptions) convertPDFText(ctx context.Context, data []byte, filename string, nPages int, scannedIdxs []int, textPages map[int]string, t0 time.Time) (ConvertResult, error) {
 	// Only send scanned pages to VLM
 	if len(scannedIdxs) > 0 {
 		rendered, err := sidecarRender(ctx, data, filename, 100)
@@ -264,14 +288,12 @@ func convertPDFText(ctx context.Context, data []byte, filename string, nPages in
 		"scanned", len(scannedIdxs), "mode", "text",
 		"elapsed", time.Since(t0).Seconds())
 
-	return ConvertResult{
-		MDContent: strings.Join(parts, "\n\n---\n\n"),
-	}, nil
+	return opts.pdfResult(parts, nil), nil
 }
 
 // mode=vision: text + VLM OCR for scanned + VLM visual descriptions for born-digital.
 // Sends every page to VLM — slow but comprehensive.
-func convertPDFVision(ctx context.Context, data []byte, filename string, nPages int, scannedIdxs []int, textPages map[int]string, scannedSet map[int]bool, t0 time.Time) (ConvertResult, error) {
+func (opts conversionOptions) convertPDFVision(ctx context.Context, data []byte, filename string, nPages int, scannedIdxs []int, textPages map[int]string, scannedSet map[int]bool, t0 time.Time) (ConvertResult, error) {
 	rendered, err := sidecarRender(ctx, data, filename, 100)
 	if err != nil {
 		return ConvertResult{}, fmt.Errorf("render: %w", err)
@@ -336,7 +358,5 @@ func convertPDFVision(ctx context.Context, data []byte, filename string, nPages 
 		"scanned", len(scannedIdxs), "visual_descs", len(visualDescs),
 		"mode", "vision", "elapsed", time.Since(t0).Seconds())
 
-	return ConvertResult{
-		MDContent: strings.Join(parts, "\n\n---\n\n"),
-	}, nil
+	return opts.pdfResult(parts, nil), nil
 }

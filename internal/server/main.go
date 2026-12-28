@@ -27,6 +27,11 @@ import (
 
 const requestQueueTimeout = 30 * time.Second
 
+const (
+	outputFormatField = "to_format"
+	markdownFormat    = "md"
+)
+
 var (
 	listenAddr  = envOr("ROUTER_PORT", "5000")
 	maxFileMB   = boundedEnvInt("MAX_FILE_SIZE_MB", 50, 1, 64)
@@ -182,7 +187,8 @@ func handleConvert(w http.ResponseWriter, r *http.Request) {
 	defer metricActive.Dec()
 	t0 := time.Now()
 
-	mode := r.URL.Query().Get("mode")
+	query := r.URL.Query()
+	mode := query.Get("mode")
 	if mode == "" {
 		mode = "text"
 	}
@@ -202,6 +208,7 @@ func handleConvert(w http.ResponseWriter, r *http.Request) {
 
 	reader := multipart.NewReader(r.Body, params["boundary"])
 	var files []uploadedFile
+	var markdownRequested bool
 
 	for partCount := 0; ; {
 		part, err := reader.NextPart()
@@ -241,6 +248,14 @@ func handleConvert(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			files = append(files, uploadedFile{name, data})
+		} else if part.FormName() == outputFormatField && part.FileName() == "" {
+			format, err := io.ReadAll(io.LimitReader(part, int64(len(markdownFormat)+1)))
+			part.Close()
+			if err != nil {
+				httpErr(w, http.StatusBadRequest, "bad multipart")
+				return
+			}
+			markdownRequested = string(format) == markdownFormat
 		} else {
 			part.Close()
 		}
@@ -254,7 +269,12 @@ func handleConvert(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	w.Header().Set("Content-Type", "application/json")
 
-	docs, err := convertUploadedFiles(ctx, files, mode)
+	// The router requests Markdown for attachments, but builds its own labels from image pages.
+	options := conversionOptions{pageLabels: markdownRequested && mode != "images"}
+	if query.Has(pageLabelsParam) {
+		options.pageLabels = query.Get(pageLabelsParam) == "true"
+	}
+	docs, err := convertUploadedFilesWith(ctx, files, mode, options.convertFile)
 	if err != nil {
 		if writeParserBackpressure(w, err) {
 			return
@@ -320,10 +340,6 @@ func writeParserBackpressure(w http.ResponseWriter, err error) bool {
 	}
 	writeProcessingError(w, http.StatusTooManyRequests, processing.ParserBusy)
 	return true
-}
-
-func convertUploadedFiles(ctx context.Context, files []uploadedFile, mode string) ([]ConvertResult, error) {
-	return convertUploadedFilesWith(ctx, files, mode, convertFile)
 }
 
 type documentConverter func(context.Context, []byte, string, string) (ConvertResult, error)

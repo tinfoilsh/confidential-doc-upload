@@ -21,6 +21,11 @@ const privateErrorFixture = "private@example.test /secret/customer.pdf secret-to
 
 func uploadRequest(t *testing.T, mode string) *http.Request {
 	t.Helper()
+	return uploadRequestWithFormat(t, mode, "")
+}
+
+func uploadRequestWithFormat(t *testing.T, mode, format string) *http.Request {
+	t.Helper()
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	part, err := writer.CreateFormFile("files", privateErrorFixture+".pdf")
@@ -29,6 +34,11 @@ func uploadRequest(t *testing.T, mode string) *http.Request {
 	}
 	if _, err := io.WriteString(part, privateErrorFixture); err != nil {
 		t.Fatal(err)
+	}
+	if format != "" {
+		if err := writer.WriteField("to_format", format); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
