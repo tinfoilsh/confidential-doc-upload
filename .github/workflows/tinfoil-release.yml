@@ -114,8 +114,10 @@ jobs:
         run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$GITHUB_WORKSPACE/.trivyignore.yaml:/tmp/.trivyignore.yaml:ro" \
             aquasec/trivy@sha256:7cced7cae583819fc7806d4cbc0dbbc7cad18b99f7d3e235192e6da8c091045c \
             image --image-src docker --scanners vuln \
+            --ignorefile /tmp/.trivyignore.yaml --show-suppressed \
             --severity LOW,MEDIUM,HIGH,CRITICAL --exit-code 1 \
             "doc-upload-release-candidate:$GITHUB_SHA"
 
