@@ -46,21 +46,25 @@ func TestPDFPageNumbers(t *testing.T) {
 	tinfoilVLM.Store(&tinfoil.OpenAIClient{Client: &client})
 
 	const numbered = "[PDF page 1 of 3]\n\nA\n\n---\n\nB\n\n---\n\n[PDF page 2 of 3]\n\nOCR\n\n---\n\n[PDF page 3 of 3]\n\nFin"
+	const plain = "A\n\n---\n\nB\n\n---\n\nOCR\n\n---\n\nFin"
 	for _, tc := range []struct {
-		mode string
-		want string
+		name, mode, format, labels, want string
 	}{
-		{"text", numbered},
-		{"vision", numbered},
-		{"raw", strings.Replace(numbered, "OCR", "", 1)},
-		{"images", "A\n\n---\n\nB\n\n---\n\n\n\n---\n\nFin"},
-		{"vlm", "[PDF page 1 of 3]\n\nOCR\n\n---\n\n[PDF page 2 of 3]\n\nOCR\n\n---\n\n[PDF page 3 of 3]\n\nOCR"},
-		{"", "A\n\n---\n\nB\n\n---\n\nOCR\n\n---\n\nFin"},
+		{"text attachment", "text", "md", "", numbered},
+		{"explicit labels", "text", "md", "true", numbered},
+		{"opt out", "text", "md", "false", plain},
+		{"direct conversion", "", "", "", plain},
+		{"direct opt in", "text", "", "true", numbered},
+		{"other format", "text", "mdx", "", plain},
+		{"vision", "vision", "md", "", numbered},
+		{"raw", "raw", "md", "", strings.Replace(numbered, "OCR", "", 1)},
+		{"images", "images", "md", "", "A\n\n---\n\nB\n\n---\n\n\n\n---\n\nFin"},
+		{"vlm", "vlm", "md", "", "[PDF page 1 of 3]\n\nOCR\n\n---\n\n[PDF page 2 of 3]\n\nOCR\n\n---\n\n[PDF page 3 of 3]\n\nOCR"},
 	} {
-		t.Run(tc.mode, func(t *testing.T) {
-			req := uploadRequest(t, tc.mode)
-			if tc.mode != "" && tc.mode != "images" {
-				req.URL.RawQuery += "&page_labels=true"
+		t.Run(tc.name, func(t *testing.T) {
+			req := uploadRequestWithFormat(t, tc.mode, tc.format)
+			if tc.labels != "" {
+				req.URL.RawQuery += "&page_labels=" + tc.labels
 			}
 			rec := httptest.NewRecorder()
 			handleConvert(rec, req)
