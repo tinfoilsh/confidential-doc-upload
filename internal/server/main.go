@@ -182,7 +182,8 @@ func handleConvert(w http.ResponseWriter, r *http.Request) {
 	defer metricActive.Dec()
 	t0 := time.Now()
 
-	mode := r.URL.Query().Get("mode")
+	query := r.URL.Query()
+	mode := query.Get("mode")
 	if mode == "" {
 		mode = "text"
 	}
@@ -254,7 +255,8 @@ func handleConvert(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	w.Header().Set("Content-Type", "application/json")
 
-	docs, err := convertUploadedFiles(ctx, files, mode)
+	options := conversionOptions{pageLabels: query.Get(pageLabelsParam) == "true"}
+	docs, err := convertUploadedFilesWith(ctx, files, mode, options.convertFile)
 	if err != nil {
 		if writeParserBackpressure(w, err) {
 			return
@@ -320,10 +322,6 @@ func writeParserBackpressure(w http.ResponseWriter, err error) bool {
 	}
 	writeProcessingError(w, http.StatusTooManyRequests, processing.ParserBusy)
 	return true
-}
-
-func convertUploadedFiles(ctx context.Context, files []uploadedFile, mode string) ([]ConvertResult, error) {
-	return convertUploadedFilesWith(ctx, files, mode, convertFile)
 }
 
 type documentConverter func(context.Context, []byte, string, string) (ConvertResult, error)
