@@ -4,7 +4,7 @@ memory: 16384
 
 containers:
   - name: "doc-upload"
-    image: "ghcr.io/tinfoilsh/confidential-doc-upload@sha256:0000000000000000000000000000000000000000000000000000000000000000" # placeholder - populated during release
+    image: "ghcr.io/tinfoilsh/confidential-doc-upload@sha256:e5918215910890c67f81adc6eb321590e113299f2d67eb94577cd064c2409225" # v0.0.43
     user: "65533:65532"
     restart: always
     networks: [web]
@@ -32,7 +32,7 @@ containers:
       start_period: 30s
 
   - name: "doc-parser"
-    image: "ghcr.io/tinfoilsh/confidential-doc-upload@sha256:0000000000000000000000000000000000000000000000000000000000000000" # placeholder - populated during release
+    image: "ghcr.io/tinfoilsh/confidential-doc-upload@sha256:e5918215910890c67f81adc6eb321590e113299f2d67eb94577cd064c2409225" # v0.0.43
     user: "65532:65532"
     command: ["/usr/local/bin/parserd"]
     restart: always
