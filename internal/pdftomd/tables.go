@@ -14,6 +14,8 @@ const (
 	joinTolerance         = 3.0
 	edgeMinLength         = 3.0
 	intersectionTolerance = 3.0
+	tableMargin           = 1.0
+	gridUnitsPerPoint     = 10
 )
 
 type edge struct {
@@ -228,6 +230,10 @@ func joinEdges(edges []edge) []edge {
 	return result
 }
 
+func gridPosition(value float64) float64 {
+	return math.Round(value*gridUnitsPerPoint) / gridUnitsPerPoint
+}
+
 func findIntersections(edges []edge) map[[2]float64]*intersection {
 	var hEdges, vEdges []edge
 	for _, e := range edges {
@@ -245,7 +251,7 @@ func findIntersections(edges []edge) map[[2]float64]*intersection {
 		for hi, h := range hEdges {
 			if v.y0 <= h.y0+tol && v.y1 >= h.y0-tol &&
 				v.x0 >= h.x0-tol && v.x0 <= h.x1+tol {
-				key := [2]float64{math.Round(v.x0*10) / 10, math.Round(h.y0*10) / 10}
+				key := [2]float64{gridPosition(v.x0), gridPosition(h.y0)}
 				ix, ok := result[key]
 				if !ok {
 					ix = &intersection{x: v.x0, y: h.y0}
@@ -264,8 +270,8 @@ func buildCells(intersections map[[2]float64]*intersection, edges []edge) []cell
 	xSet := make(map[float64]bool)
 	ySet := make(map[float64]bool)
 	for _, ix := range intersections {
-		xSet[math.Round(ix.x*10)/10] = true
-		ySet[math.Round(ix.y*10)/10] = true
+		xSet[gridPosition(ix.x)] = true
+		ySet[gridPosition(ix.y)] = true
 	}
 	var xs, ys []float64
 	for x := range xSet {
@@ -403,13 +409,11 @@ func renderTableMarkdown(cells []cell, page *mupdf.Page) string {
 		}
 		for _, line := range block.Lines {
 			for _, ch := range line.Chars {
-				cx, cy := ch.Origin[0], ch.Origin[1]
+				cx, cy := gridPosition(ch.Origin[0]), ch.Origin[1]
 				col := -1
-				for c := 0; c < nCols; c++ {
-					if cx >= xs[c]-1 && cx < xs[c+1]+1 {
-						col = c
-						break
-					}
+				// Glyph origins on a shared border belong to the column on its right.
+				if cx >= xs[0]-tableMargin && cx < xs[nCols]+tableMargin {
+					col = sort.Search(nCols-1, func(c int) bool { return cx < xs[c+1] })
 				}
 				row := -1
 				for r := 0; r < nRows; r++ {
