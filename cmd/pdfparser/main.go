@@ -1,8 +1,9 @@
 package main
 
 import (
-	"encoding/base64"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"flag"
 	"fmt"
 	"io"
@@ -18,13 +19,13 @@ type pageOutput struct {
 	Page      int    `json:"page"`
 	MDContent string `json:"md_content"`
 	IsScanned bool   `json:"is_scanned"`
-	Image     string `json:"image,omitempty"`
+	Image     []byte `json:"image,omitempty"`
 }
 
 type parseOutput struct {
-	Format    string       `json:"format"`
-	Pages     []pageOutput `json:"pages"`
-	PageCount int          `json:"page_count"`
+	Format    string               `json:"format"`
+	Pages     []pdftomd.PageResult `json:"pages"`
+	PageCount int                  `json:"page_count"`
 }
 
 func main() {
@@ -65,29 +66,42 @@ func main() {
 		fatal("convert: %v", err)
 	}
 
-	output := parseOutput{
-		Format:    "pdf",
-		PageCount: len(results),
+	var renderPage func(int) ([]byte, error)
+	if *render {
+		renderPage = func(index int) ([]byte, error) {
+			return doc.RenderPagePNG(index, *dpi)
+		}
 	}
+	if err := writeOutput(os.Stdout, results, renderPage); err != nil {
+		fatal("encode output: %v", err)
+	}
+}
 
-	for _, r := range results {
+func writeOutput(w io.Writer, results []pdftomd.PageResult, renderPage func(int) ([]byte, error)) error {
+	// Render during encoding so the parser never retains a document's worth of
+	// PNGs or base64 strings. The broker discards stdout if the parser fails.
+	marshalPage := jsonv2.MarshalToFunc(func(enc *jsontext.Encoder, r pdftomd.PageResult) error {
 		po := pageOutput{
 			Page:      r.PageNum,
 			MDContent: r.Markdown,
 			IsScanned: r.IsScanned,
 		}
-		if *render {
-			png, err := doc.RenderPagePNG(r.PageNum-1, *dpi)
-			if err == nil && len(png) > 0 {
-				po.Image = base64.StdEncoding.EncodeToString(png)
+		if renderPage != nil {
+			png, err := renderPage(r.PageNum - 1)
+			if err != nil {
+				return err
 			}
+			if len(png) == 0 {
+				return fmt.Errorf("empty page image")
+			}
+			po.Image = png
 		}
-		output.Pages = append(output.Pages, po)
-	}
+		return jsonv2.MarshalEncode(enc, po)
+	})
 
-	if err := json.NewEncoder(os.Stdout).Encode(output); err != nil {
-		fatal("encode output: %v", err)
-	}
+	output := parseOutput{Format: "pdf", Pages: results, PageCount: len(results)}
+	enc := jsontext.NewEncoder(w, json.DefaultOptionsV1())
+	return jsonv2.MarshalEncode(enc, output, jsonv2.WithMarshalers(marshalPage))
 }
 
 func fatal(format string, args ...any) {

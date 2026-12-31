@@ -1,7 +1,10 @@
 #include "shim.h"
 
+/* Decoded scans compete with Go's heap reservations and page buffers under RLIMIT_AS. */
+enum { PDF_STORE_BYTES = 32 << 20 };
+
 fz_context* mupdf_new_context(void) {
-    fz_context *ctx = fz_new_context(NULL, NULL, FZ_STORE_DEFAULT);
+    fz_context *ctx = fz_new_context(NULL, NULL, PDF_STORE_BYTES);
     if (ctx)
         fz_register_document_handlers(ctx);
     return ctx;
