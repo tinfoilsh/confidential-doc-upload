@@ -54,7 +54,7 @@ FROM python:3.12.16-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732
 # (CVE-2026-4738). Drop each pin once the base image includes that version.
 RUN apk add --no-cache --upgrade \
     busybox=1.37.0-r35 busybox-binsh=1.37.0-r35 ssl_client=1.37.0-r35 \
-    krb5-libs=1.22.5-r0 sqlite-libs=3.54.1-r1 zlib=1.4-r0
+    krb5-libs=1.22.5-r0 sqlite-libs=3.54.1-r2 zlib=1.4-r0
 RUN addgroup -S -g 65532 app && \
     adduser -S -D -H -u 65532 -G app app && \
     install -d -o app -g app -m 0750 /run/docparser
