@@ -58,3 +58,31 @@ func TestProcessingErrorsKeepPrivateDataOutOfLogs(t *testing.T) {
 		})
 	}
 }
+
+func TestSuccessfulConversionsKeepPerDocumentMetadataOutOfLogs(t *testing.T) {
+	originalClient, originalLogger := parserHTTPClient, slog.Default()
+	t.Cleanup(func() {
+		parserHTTPClient = originalClient
+		slog.SetDefault(originalLogger)
+	})
+	for _, result := range []string{
+		`{"format":"pdf","pages":[{"page":1,"text":"private contents"}]}`,
+		`{"format":"text","md_content":"private contents"}`,
+	} {
+		var logs bytes.Buffer
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		parserHTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(result))}, nil
+		})}
+		rec := httptest.NewRecorder()
+		handleConvert(rec, uploadRequestWithFormat(t, "text", "md"))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "private contents") {
+			t.Fatalf("document was not converted: %s", rec.Body.String())
+		}
+		for _, field := range []string{`"file"`, `"format"`, `"pages"`, `"scanned"`, `"born_digital"`, "private contents"} {
+			if strings.Contains(logs.String(), field) {
+				t.Errorf("document field %s in service log", field)
+			}
+		}
+	}
+}

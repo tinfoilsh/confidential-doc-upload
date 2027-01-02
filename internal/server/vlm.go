@@ -241,8 +241,7 @@ func truncateRepetition(s string) string {
 			}
 		}
 		if bestLen > 0 {
-			slog.Warn("excised VLM repetition loop",
-				"at_byte", i, "removed_bytes", bestLen, "text_len", len(b))
+			slog.Warn("excised VLM repetition loop")
 			b = append(b[:i], b[i+bestLen:]...)
 			changed = true
 		} else {
