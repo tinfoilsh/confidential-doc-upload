@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"math/bits"
 	"strings"
-	"time"
 
 	"github.com/tinfoilsh/confidential-doc-upload/internal/processing"
 )
@@ -69,8 +68,6 @@ func (opts conversionOptions) pdfResult(parts []string, pages []PageResult) Conv
 // mode "raw":              text layer only, no VLM, no images — fastest possible.
 // mode "vlm":              VLM full-page OCR on every page — highest quality, slowest.
 func (opts conversionOptions) convertFile(ctx context.Context, data []byte, filename string, mode string) (ConvertResult, error) {
-	t0 := time.Now()
-
 	extracted, err := sidecarExtract(ctx, data, filename)
 	if err != nil {
 		return ConvertResult{}, fmt.Errorf("extract: %w", err)
@@ -78,8 +75,6 @@ func (opts conversionOptions) convertFile(ctx context.Context, data []byte, file
 
 	// Non-PDF/image formats: direct markdown, no VLM needed
 	if extracted.Format != "pdf" && extracted.Format != "image" {
-		slog.Info("processed", "file", filename, "format", extracted.Format,
-			"elapsed", time.Since(t0).Seconds())
 		return ConvertResult{MDContent: extracted.MDContent}, nil
 	}
 
@@ -116,7 +111,6 @@ func convertImage(ctx context.Context, data []byte, filename string, mode string
 }
 
 func (opts conversionOptions) convertPDF(ctx context.Context, data []byte, filename, mode string, extracted ExtractResult) (ConvertResult, error) {
-	t0 := time.Now()
 	nPages := len(extracted.Pages)
 
 	var scannedIdxs []int
@@ -130,9 +124,6 @@ func (opts conversionOptions) convertPDF(ctx context.Context, data []byte, filen
 			textPages[p.Page] = p.Text
 		}
 	}
-
-	slog.Info("classified", "file", filename, "pages", nPages,
-		"scanned", len(scannedIdxs), "born_digital", len(textPages), "mode", mode)
 
 	// Record document metrics (coarse-grained for privacy).
 	// Size is rounded to next power of 2 to prevent document fingerprinting.
@@ -152,11 +143,11 @@ func (opts conversionOptions) convertPDF(ctx context.Context, data []byte, filen
 	case "images":
 		return opts.convertPDFImages(ctx, data, filename, nPages, textPages, scannedSet)
 	case "vlm":
-		return opts.convertPDFVLM(ctx, data, filename, nPages, t0)
+		return opts.convertPDFVLM(ctx, data, filename, nPages)
 	case "vision":
-		return opts.convertPDFVision(ctx, data, filename, nPages, scannedIdxs, textPages, scannedSet, t0)
+		return opts.convertPDFVision(ctx, data, filename, nPages, scannedIdxs, textPages, scannedSet)
 	default: // "text"
-		return opts.convertPDFText(ctx, data, filename, nPages, scannedIdxs, textPages, t0)
+		return opts.convertPDFText(ctx, data, filename, nPages, scannedIdxs, textPages)
 	}
 }
 
@@ -197,7 +188,7 @@ func (opts conversionOptions) convertPDFRaw(nPages int, textPages map[int]string
 }
 
 // mode=vlm: Gemma full-page OCR on every page — highest quality
-func (opts conversionOptions) convertPDFVLM(ctx context.Context, data []byte, filename string, nPages int, t0 time.Time) (ConvertResult, error) {
+func (opts conversionOptions) convertPDFVLM(ctx context.Context, data []byte, filename string, nPages int) (ConvertResult, error) {
 	rendered, err := sidecarRender(ctx, data, filename, 150)
 	if err != nil {
 		return ConvertResult{}, fmt.Errorf("render: %w", err)
@@ -232,15 +223,12 @@ func (opts conversionOptions) convertPDFVLM(ctx context.Context, data []byte, fi
 		return ConvertResult{}, processing.AtStage(firstErr, processing.OCRFailed)
 	}
 
-	slog.Info("processed", "file", filename, "pages", nPages,
-		"mode", "vlm", "elapsed", time.Since(t0).Seconds())
-
 	return opts.pdfResult(parts, nil), nil
 }
 
 // mode=text (default): text extraction for born-digital, VLM OCR for scanned only.
 // No VLM calls for born-digital pages — fast for native PDFs.
-func (opts conversionOptions) convertPDFText(ctx context.Context, data []byte, filename string, nPages int, scannedIdxs []int, textPages map[int]string, t0 time.Time) (ConvertResult, error) {
+func (opts conversionOptions) convertPDFText(ctx context.Context, data []byte, filename string, nPages int, scannedIdxs []int, textPages map[int]string) (ConvertResult, error) {
 	// Only send scanned pages to VLM
 	if len(scannedIdxs) > 0 {
 		rendered, err := sidecarRender(ctx, data, filename, 100)
@@ -284,16 +272,12 @@ func (opts conversionOptions) convertPDFText(ctx context.Context, data []byte, f
 		parts = append(parts, textPages[i])
 	}
 
-	slog.Info("processed", "file", filename, "pages", nPages,
-		"scanned", len(scannedIdxs), "mode", "text",
-		"elapsed", time.Since(t0).Seconds())
-
 	return opts.pdfResult(parts, nil), nil
 }
 
 // mode=vision: text + VLM OCR for scanned + VLM visual descriptions for born-digital.
 // Sends every page to VLM — slow but comprehensive.
-func (opts conversionOptions) convertPDFVision(ctx context.Context, data []byte, filename string, nPages int, scannedIdxs []int, textPages map[int]string, scannedSet map[int]bool, t0 time.Time) (ConvertResult, error) {
+func (opts conversionOptions) convertPDFVision(ctx context.Context, data []byte, filename string, nPages int, scannedIdxs []int, textPages map[int]string, scannedSet map[int]bool) (ConvertResult, error) {
 	rendered, err := sidecarRender(ctx, data, filename, 100)
 	if err != nil {
 		return ConvertResult{}, fmt.Errorf("render: %w", err)
@@ -353,10 +337,6 @@ func (opts conversionOptions) convertPDFVision(ctx context.Context, data []byte,
 		}
 		parts = append(parts, md)
 	}
-
-	slog.Info("processed", "file", filename, "pages", nPages,
-		"scanned", len(scannedIdxs), "visual_descs", len(visualDescs),
-		"mode", "vision", "elapsed", time.Since(t0).Seconds())
 
 	return opts.pdfResult(parts, nil), nil
 }
