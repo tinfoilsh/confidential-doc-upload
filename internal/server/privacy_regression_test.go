@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"testing"
 )
@@ -79,7 +80,7 @@ func TestSuccessfulConversionsKeepPerDocumentMetadataOutOfLogs(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "private contents") {
 			t.Fatalf("document was not converted: %s", rec.Body.String())
 		}
-		for _, field := range []string{`"file"`, `"format"`, `"pages"`, `"scanned"`, `"born_digital"`, "private contents"} {
+		for _, field := range []string{`"file"`, `"format"`, `"pages"`, `"scanned"`, `"born_digital"`, "private contents", privateErrorFixture, path.Base(privateErrorFixture + ".pdf")} {
 			if strings.Contains(logs.String(), field) {
 				t.Errorf("document field %s in service log", field)
 			}
